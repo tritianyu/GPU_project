@@ -6,7 +6,6 @@
 #include <cublas_v2.h>
 #include <cusparse.h>
 #include <map>
-#include <sstream>
 
 namespace pf {
 namespace {
@@ -426,12 +425,5 @@ struct GPU final:Engine {
 } // namespace
 std::unique_ptr<Engine> gpu_engine(const Grid& g,const Options& o) {
     return std::make_unique<GPU>(g,o);
-}
-std::string gpu_info() {
-    int id,rt,drv; cudaDeviceProp p{};
-    check(cudaGetDevice(&id)); check(cudaGetDeviceProperties(&p,id));
-    check(cudaRuntimeGetVersion(&rt)); check(cudaDriverGetVersion(&drv));
-    std::ostringstream s; s<<p.name<<" sm_"<<p.major<<p.minor<<" runtime="<<rt<<" driver="<<drv;
-    return s.str();
 }
 } // namespace pf

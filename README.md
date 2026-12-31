@@ -5,33 +5,110 @@
 论文里的主方法对应 `--method gain`。当前交付为源码，尚未编译、运行或测量性能。
 报告中的数值例子来自数学推导。
 
-## 在服务器上开始
+## 已有仓库和 gpu_deps 环境时，先跑这一组
 
-先进入含有 CMakeLists.txt 的目录。目标环境为 Linux、CMake 3.24 或更高、
-支持 C++17 的主机编译器、CUDA Toolkit 12 或更高（含 nvcc、cuBLAS、cuSPARSE、CUB）、
-LAPACKE、BLAS/LAPACK、SuiteSparse KLU 和 OpenMP。批处理使用 Bash 和
-Python 3.8 以上的标准库。程序直接读取 .m 文件中的数值表，无需 MATLAB。
-Debian 或 Ubuntu 上可用下面的包安装 CPU 端依赖。学校集群可以加载等价模块。
+在 Nash 登录节点执行以下命令。若服务器上有未提交的 README 修改，请先保留副本或用
+`git stash push -- README.md` 保存，再更新仓库。
 
 ```bash
-sudo apt-get install build-essential cmake liblapacke-dev libopenblas-dev libsuitesparse-dev
+cd ~/GPU_project
+git pull --ff-only origin main
+micromamba activate gpu_deps
+bash scripts/first.sh
 ```
 
-在能够看到目标 GPU 的节点上执行以下命令。编译节点看不到卡时，按实际设备设置
-`-DCMAKE_CUDA_ARCHITECTURES=80`（A100 示例）或其他匹配的算力编号。
+脚本编译到 `build-nash/`，一次申请一个 GPU shard、4 个 CPU 和 4G 内存，依次运行
+模型检查、CPU/GPU 一致性检查和 118、300 母线的小规模对照。默认算力为 7.5，
+其他型号可用 `PF_ARCH=86 bash scripts/first.sh` 等命令覆盖。已有其他编译目录可以保留。
+最后一行给出 `runs/first-XXXXXXXX.tar.gz` 的实际文件名。编译或检查失败时也保留日志。
+这组数据只用于检查，报告的正式计时另跑。
+
+**[实验顺序、对应命令和结果回传](scripts/EXPERIMENTS.md)**。下面是首次安装和手动分步运行的说明。
+
+## 在 Nash 上编译和运行
+
+在登录节点准备环境、编译并提交作业。单个程序或整组实验都由 Slurm 分配计算节点。
+以下命令使用 Bash，在仓库根目录执行。用户名 `login` 按学校账号替换。
+
+### 第一次登录和检查资源
 
 ```bash
+ssh -K login@nash.ensimag.fr
+git clone https://github.com/tritianyu/GPU_project.git
+cd GPU_project
+sinfo -o "%15P %10a %25G %N"
+srun --gres=shard:1 --cpus-per-task=4 --mem=4G \
+  nvidia-smi --query-gpu=name,compute_cap,memory.total --format=csv
+```
+
+已有仓库时直接进入该目录。使用整卡配额时可按分区配置把 `--gres=shard:1` 换为
+`--gres=gpu:1`。按课程 Lab 1 的共享 GPU 设置，以下示例申请一个 shard。
+`--mem=4G` 指每个节点的主机内存。共享 GPU 上的其他作业可能影响计时，
+正式实验要保留作业号、设备型号、资源申请和重复测量的分布。
+参见 [Slurm 共享 GPU](https://slurm.schedmd.com/gres.html#Sharding) 和
+[srun 资源参数](https://slurm.schedmd.com/srun.html)。
+
+### 准备登录节点上的依赖
+
+已有 `gpu_deps` 时只需激活。首次安装可按
+[micromamba 官方说明](https://mamba.readthedocs.io/en/latest/installation/micromamba-installation.html)
+在用户目录安装，按安装提示重新打开终端或加载 Bash 配置。以下命令只需执行一次。
+
+```bash
+"${SHELL}" <(curl -fsSL https://micro.mamba.pm/install.sh)
+# 安装并初始化 Bash 后重新登录，再创建环境
+micromamba create -n gpu_deps -c conda-forge openblas liblapacke suitesparse -y
+```
+
+每次登录后，在编译、`srun` 或 `sbatch` 前激活相同的环境。下面的 `nvcc`
+使用集群提供的 CUDA Toolkit。找不到时先查看学校可用的 CUDA 模块。
+
+```bash
+cd ~/GPU_project
+micromamba activate gpu_deps
+echo "$CONDA_PREFIX"
+cmake --version
+nvcc --version
 (cd data && sha256sum -c SHA256SUMS)
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=native
-cmake --build build --parallel 4
-bash scripts/run.sh validate runs/check
-bash scripts/run.sh smoke runs/smoke
 ```
 
-只需要 CPU 时可另建目录，加上 `-DPF_CUDA=OFF`。缺少 KLU 或 OpenMP 时可以
-分别用 `-DPF_KLU=OFF` 和 `-DPF_OPENMP=OFF`，同时从相应的批处理中排除
-KLU 或多线程任务。完整对照需要这两个组件。单线程基线建议绑定一个物理核，
-并将所有 BLAS 线程数限制为 1。脚本设置了库线程数，CPU 资源和绑核由服务器作业分配决定。
+需要 CMake 3.23 或更高、C++17、OpenMP、CUDA Toolkit 12 或更高（含 cuBLAS、
+cuSPARSE 和 CUB）、LAPACKE、BLAS/LAPACK 和 SuiteSparse KLU。
+汇总脚本使用 Python 3.8 以上的标准库。程序直接读取 .m 数值表，无需 MATLAB。
+若系统 CMake 或 Python 过旧，可用
+`micromamba install -n gpu_deps -c conda-forge 'cmake>=3.23' 'python>=3.8'`。
+
+### 登录节点编译
+
+下例按计算节点报告的算力 7.5 选择 `75`。如果分配到其他设备，按查询结果改写
+架构编号，例如 8.6 对应 `86`。登录节点可能看不到 GPU，请显式指定目标架构。
+参见 [CMake CUDA_ARCHITECTURES](https://cmake.org/cmake/help/latest/prop_tgt/CUDA_ARCHITECTURES.html)。
+
+```bash
+cmake -S . -B build \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES=75 \
+  -DCMAKE_PREFIX_PATH="$CONDA_PREFIX"
+cmake --build build --parallel 4
+```
+
+配置输出会显示 LAPACKE 和 KLU 的头文件目录、库文件及 CUDA 架构。
+如果旧缓存仍指向另一个环境，换用新构建目录，并设置 `BIN` 指向对应的 pfbench。
+只做 CPU 对照时可加 `-DPF_CUDA=OFF` 并设置 `BACKENDS=cpu`。缺少 KLU 或 OpenMP
+时可加 `-DPF_KLU=OFF` 或 `-DPF_OPENMP=OFF`，相应排除 KLU 或多线程实验。
+
+### 计算节点检查
+
+```bash
+srun --gres=shard:1 --cpus-per-task=4 --mem=4G ./build/device_query
+srun --ntasks=1 --cpus-per-task=1 --mem=4G bash scripts/run.sh validate runs/check
+srun --gres=shard:1 --cpus-per-task=4 --mem=4G bash scripts/run.sh smoke runs/smoke
+```
+
+`device_query` 查询当前作业可见的 CUDA 设备。`validate` 只需要 CPU。
+`smoke` 在一次分配中顺序完成 CPU 和 GPU 两端的拟合及潮流求解。
+每次使用全新的输出目录。省略末尾的目录名会按作业号自动命名。
+在已有的计算节点交互式作业内可直接执行 `bash scripts/run.sh smoke`。
 
 ## 建议的检查顺序
 
@@ -49,29 +126,41 @@ python3 scripts/compare.py runs/smoke/case118_{cpu,gpu}_gain_mixed_fit_r1.invers
 python3 scripts/compare.py runs/smoke/case118_{cpu,gpu}_gain_default_solve_r1.state.csv
 ```
 
-3. 先做一次小规模完整求解，再决定长实验的作业时限。每次批处理使用新目录。
-   默认主实验包含 6 个网络，每个网络 20 个变体，每个变体 11 次独立计时。
-   每次计时在同一进程内预热 3 次。输出含失败记录，只有整组成功才给出速度比。
+3. 在同一个作业里跑两组小算例，确认运行时间和内存需求。直接执行单个求解器时也要限制 BLAS 线程数。
 
 ```bash
-CASES="case118 case300" REPS=1 WARMUP=0 METHODS="gain ilu klu" bash scripts/run.sh main runs/pilot
-bash scripts/run.sh shapes runs/shapes
-bash scripts/run.sh main runs/main
-bash scripts/run.sh ablations runs/ablations
-bash scripts/run.sh sensitivity runs/sensitivity
-bash scripts/run.sh profile runs/profile
-bash scripts/run.sh scaling runs/scaling
+CASES="case118 case300" REPS=1 WARMUP=0 METHODS="gain ilu klu" \
+  srun --gres=shard:1 --cpus-per-task=4 --mem=4G bash scripts/run.sh main runs/pilot
+
+srun --gres=shard:1 --cpus-per-task=4 --mem=4G \
+  env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+  ./build/pfbench --case data/case118.m --backend gpu --method gain \
+  --mode solve --out runs/manual --tag example
 ```
 
-可用 `PLAN_ONLY=1` 先生成实验清单。更多筛选参数和统计定义见
-[scripts/README.md](scripts/README.md)。手动运行单个算例的方式如下。
+### 长实验与作业管理
+
+主实验有 6 个网络，每个网络 20 个变体，每个变体 11 次独立计时。
+每次计时在同一进程内预热 3 次。可以先在登录节点生成清单，再按算例分批提交。
+下例的时限和内存仅为起点，按试跑估计和分区限制调整。
 
 ```bash
-OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 build/pfbench --case data/case118.m \
-  --backend gpu --method gain --mode solve --out runs/manual --tag example
-build/pfbench --help
+PLAN_ONLY=1 bash scripts/run.sh main runs/preview
+CASES=case118 sbatch --time=00:30:00 scripts/run.sbatch main
+squeue -u "$USER"
 ```
 
+`scripts/run.sbatch` 默认申请一个 shard、4 个 CPU 和 4G 主机内存。
+日志为 `pfbench-<作业号>.out`，上例的结果为 `runs/main-<作业号>/`。
+优先检查 `failures.csv`。完整的分组计时通过检查后才计算速度比。
+完整两跳拟合可能需要更多内存。CPU 扩展实验只申请 CPU。
+
+```bash
+srun --ntasks=1 --cpus-per-task=1 --mem=4G bash scripts/run.sh shapes
+srun --ntasks=1 --cpus-per-task=4 --mem=4G bash scripts/run.sh scaling
+```
+
+更多筛选参数和统计定义见 [scripts/README.md](scripts/README.md)。
 单次命令使用相同目录和标签会覆盖原始输出。批处理拒绝复用旧目录。
 
 ## 算法和对照

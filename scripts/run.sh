@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run from the repository root. See scripts/README.md for the experiment matrix.
+# On Nash launch this script once per suite with srun or scripts/run.sbatch.
 set -euo pipefail
 export LC_ALL=C
 die() { printf '%s\n' "$*" >&2; exit 2; }
@@ -17,11 +17,25 @@ case "$suite" in
     *) die "Usage: bash scripts/run.sh {smoke|validate|shapes|main|ablations|sensitivity|scaling|profile} [OUT]" ;;
 esac
 (( $# <= 2 )) || die "Expected suite and optional output directory"
-out=${2:-runs/$suite-$(date -u +%Y%m%dT%H%M%SZ)}
+out=${2:-runs/$suite-${SLURM_JOB_ID:-$(date -u +%Y%m%dT%H%M%SZ)}}
 bin=${BIN:-build/pfbench}
 read -ra grids <<< "${CASES:-$cases}"
 read -ra devices <<< "${BACKENDS:-$backends}"
-read -ra cores <<< "${THREADS:-1 2 4 8}"
+cores=(1 2 4 8)
+limit=
+if [[ $suite == scaling ]]; then
+    if [[ -n ${THREADS:-} ]]; then read -ra cores <<< "$THREADS"; fi
+    if [[ -n ${SLURM_JOB_ID:-} || -n ${SLURM_CPUS_PER_TASK:-} ]]; then
+        limit=${SLURM_CPUS_PER_TASK:-1}
+        [[ $limit =~ ^[1-9][0-9]*$ ]] || die "Invalid SLURM_CPUS_PER_TASK: $limit"
+        if [[ -z ${THREADS:-} ]]; then
+            cores=(1)
+            for t in 2 4 8; do
+                if (( t <= limit )); then cores+=("$t"); fi
+            done
+        fi
+    fi
+fi
 reps=${REPS:-$reps}
 warm=${WARMUP:-$warm}
 seed=${SEED:-2026}
@@ -29,12 +43,25 @@ for x in "$reps" "$warm" "$seed" "${cores[@]}"; do
     [[ $x =~ ^(0|[1-9][0-9]{0,8})$ ]] || die "Invalid integer: $x"
 done
 (( reps > 0 && seed > 0 )) || die "REPS and SEED must be positive"
-for x in "${cores[@]}"; do (( x > 0 )) || die "Invalid thread count"; done
+for x in "${cores[@]}"; do
+    (( x > 0 )) || die "Invalid thread count"
+    if [[ $suite == scaling && -n ${limit:-} ]] && (( x > limit )); then
+        die "THREADS requests $x CPUs, Slurm allocated $limit. Increase --cpus-per-task or reduce THREADS."
+    fi
+done
 for x in "${devices[@]}"; do [[ $x == cpu || $x == gpu ]] || die "Invalid backend: $x"; done
 for x in "${grids[@]}"; do
     [[ $x =~ ^[[:alnum:]_]+$ && -f data/$x.m ]] || die "Missing case data/$x.m"
 done
-[[ ${PLAN_ONLY:-0} == 1 || -x "$bin" ]] || die "Cannot execute $bin"
+if [[ ${PLAN_ONLY:-0} != 1 ]]; then
+    if [[ -z ${SLURM_JOB_ID:-} && ${PF_LOCAL:-0} != 1 ]] && command -v srun >/dev/null; then
+        die "Outside a Slurm allocation. Use srun with bash scripts/run.sh $suite (see README). For a standalone workstation set PF_LOCAL=1."
+    fi
+    [[ -x "$bin" ]] || die "Cannot execute $bin"
+    if [[ $suite == validate || $suite == smoke ]]; then
+        command -v python3 >/dev/null || die "Python 3.8+ is required for validation"
+    fi
+fi
 
 # Jobs in this array contain only case IDs, identifiers and numeric CLI settings.
 # File paths are passed separately and never evaluated as shell source.
@@ -121,6 +148,10 @@ for grid in "${grids[@]}"; do
 done
 count=${#jobs[@]}
 (( count > 0 )) || die "No jobs selected"
+uses_gpu=0
+for job in "${jobs[@]}"; do
+    if [[ $job == *,gpu,* ]]; then uses_gpu=1; break; fi
+done
 mkdir -p -- "$(dirname -- "$out")"
 mkdir -- "$out" || die "Choose a new directory to avoid mixing experiments"
 
@@ -149,20 +180,33 @@ if [[ ${PLAN_ONLY:-0} == 1 ]]; then exit 0; fi
 
 export OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 BLIS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
 export OMP_NUM_THREADS=1 OMP_DYNAMIC=FALSE OMP_PROC_BIND=${OMP_PROC_BIND:-close} OMP_PLACES=${OMP_PLACES:-cores}
+if [[ -n ${CONDA_PREFIX:-} && -d $CONDA_PREFIX/lib ]]; then
+    export LD_LIBRARY_PATH="$CONDA_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+echo "Output: $out"
 {
     date -u
     echo "suite=$suite seed=$seed reps=$reps warmup=$warm bin=$bin"
+    git rev-parse HEAD || :
     uname -smr
-    env | grep -E '^(OMP_|OPENBLAS_NUM_THREADS|MKL_NUM_THREADS|BLIS_NUM_THREADS|VECLIB_MAXIMUM_THREADS|CUDA_VISIBLE_DEVICES|SLURM_CPUS_PER_TASK)='
+    hostname
+    env | grep -E '^(OMP_[A-Z_]+|OPENBLAS_NUM_THREADS|MKL_NUM_THREADS|BLIS_NUM_THREADS|VECLIB_MAXIMUM_THREADS|CUDA_VISIBLE_DEVICES|CONDA_PREFIX|SLURM_(JOB_ID|STEP_ID|JOB_PARTITION|JOB_NODELIST|CPUS_PER_TASK|MEM_PER_NODE|JOB_GPUS|STEP_GPUS|TRES_PER_TASK))='
     taskset -pc $$ || :
     lscpu || :
-    nvidia-smi --query-gpu=index,name,driver_version,clocks.sm,clocks.mem,memory.total --format=csv || :
+    if (( uses_gpu )); then
+        nvidia-smi --query-gpu=index,name,driver_version,clocks.sm,clocks.mem,memory.total --format=csv || :
+    fi
     nvcc --version || :
     c++ --version || :
     sha256sum "$bin" data/*.m || :
-    grep -E '^CMAKE_(BUILD_TYPE|CXX_FLAGS|CUDA_FLAGS|CUDA_ARCHITECTURES)' "$(dirname -- "$bin")/CMakeCache.txt" || :
+    grep -E '^(CMAKE_(BUILD_TYPE|CXX_FLAGS|CUDA_FLAGS|CUDA_ARCHITECTURES|PREFIX_PATH)|KLU_LIBRARY|LAPACKE_LIBRARY)' "$(dirname -- "$bin")/CMakeCache.txt" || :
+    if command -v ldd >/dev/null; then ldd "$bin" || :; fi
 } > "$out/environment.txt" 2>&1
 printf 'tag,exit\n' > "$out/exits.csv"
+query="$(dirname -- "$bin")/device_query"
+if (( uses_gpu )) && [[ -x $query ]]; then
+    "$query" >> "$out/environment.txt" 2>&1 || die "CUDA device query failed. See $out/environment.txt and check the Slurm GPU allocation."
+fi
 index=0
 missing=0
 while IFS=, read -r tag grid device method mode variant r flags; do
@@ -179,7 +223,11 @@ while IFS=, read -r tag grid device method mode variant r flags; do
     if [[ ! -s "$out/$tag.csv" ]]; then missing=$((missing+1)); fi
 done < "$out/plan.csv"
 if command -v python3 >/dev/null; then
-    python3 scripts/summarize.py "$out"
+    case "$suite" in
+        smoke) python3 scripts/summarize.py "$out" --strict --compare-smoke ;;
+        validate) python3 scripts/summarize.py "$out" --strict ;;
+        *) python3 scripts/summarize.py "$out" ;;
+    esac
 else
     echo "To summarize later, run python3 scripts/summarize.py \"$out\""
 fi

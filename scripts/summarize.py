@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Reconcile a run manifest with recorded exits and timed CSVs. Requires Python 3.8+."""
 import argparse
+import contextlib
 import csv
 import math
 from collections import defaultdict
@@ -119,7 +120,42 @@ def add_ratios(summary):
             row.update(ref_method=name, ref_ms=best, R_solver=best / gpu)
 
 
-def main(out):
+def compare_smoke(out, plan, failures):
+    # Keep trial failures separate from numerical disagreements. Failed
+    # solves can still have a state file containing the last iterate.
+    from compare import compare, load
+
+    failed = {item["tag"] for item in failures}
+    pairs = defaultdict(dict)
+    for item in plan:
+        key = tuple(item[k] for k in ("case", "method", "variant", "mode", "rep"))
+        pairs[key][item["backend"]] = item["tag"]
+    checks = errors = 0
+    log = out / "comparisons.txt"
+    with log.open("w") as stream, contextlib.redirect_stdout(stream):
+        for key, tags in sorted(pairs.items()):
+            if "cpu" not in tags or "gpu" not in tags:
+                print("SKIP single backend", *key)
+                continue
+            if failed.intersection(tags.values()):
+                print("SKIP failed trial", *key)
+                continue
+            for suffix in (("tiles", "inverse") if key[3] == "fit" else ("state",)):
+                print("Comparing", *key, suffix)
+                checks += 1
+                try:
+                    a, b = [load(out / f"{tags[d]}.{suffix}.csv") for d in ("cpu", "gpu")]
+                    ok = compare(a, b, 1e-8, 1e-8)
+                except (ValueError, KeyError, TypeError, OSError, csv.Error) as exc:
+                    print(exc)
+                    ok = False
+                print("PASS" if ok else "FAIL")
+                errors += int(not ok)
+    print(f"{checks-errors}/{checks} CPU/GPU comparisons passed. See {log}.")
+    return errors
+
+
+def main(out, strict=False, smoke=False):
     plan = rows(out / "plan.csv")
     exits = {item["tag"]: item["exit"] for item in rows(out / "exits.csv")}
     groups = defaultdict(list)
@@ -141,9 +177,14 @@ def main(out):
     save(out / "failures.csv", failures, ("tag", "reason", "exit", "elapsed_ms", "final_mismatch"))
     print(f"{len(plan)-len(failures)}/{len(plan)} valid trials. See {out}/summary.csv "
           f"and {out}/failures.csv.")
+    errors = compare_smoke(out, plan, failures) if smoke else 0
+    return int(bool(errors or (strict and (failures or not plan))))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
-    main(parser.parse_args().out)
+    parser.add_argument("--strict", action="store_true", help="Fail if any planned trial failed")
+    parser.add_argument("--compare-smoke", action="store_true", help="Check paired smoke exports")
+    args = parser.parse_args()
+    raise SystemExit(main(args.out, args.strict, args.compare_smoke))
