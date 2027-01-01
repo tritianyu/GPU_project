@@ -1,6 +1,79 @@
 # Nash 实验顺序与结果回传
 
-## 第一次只跑试验组
+## 最后一轮静态 Cap64 对照
+
+已有仓库和 `gpu_deps` 环境时，在 Nash 登录节点运行下面四行即可。脚本内部调用
+`srun`，外层不用再申请计算节点。每个网络单独申请资源，网络内按固定随机种子交错运行。
+
+```bash
+cd ~/GPU_project
+git pull --ff-only origin main
+micromamba activate gpu_deps
+bash scripts/final.sh
+```
+
+预检包含 118、300 母线的 PV 转 PQ 重建、一跳支撑重构、静态和动态的两种启用时机、
+CPU/GPU 数值对照，以及 1354 母线的超限拟合。结构统计覆盖所选网络。预检不通过时
+先查看 `check.log` 和 `build.log`。默认申请 `shard:1`、4 个 CPU 和 4G 内存，
+可通过 `PF_GRES`、`PF_MEM` 和 `PF_ARCH` 调整。
+
+| 阶段 | 任务 | 用途 |
+|---|---|---|
+| main | 六个网络各 15 种配置，每次预热 3 次，独立计时 5 次，共 450 次 | 比较完整潮流时间、中位数及四分位距 |
+| profile | 1354 和 9241 母线各 10 种 GPU 配置，预热 1 次，计时 1 次 | 区分设备 QR、回退、选择和应用开销，单独统计 |
+| m500 | 默认另跑 13659 母线的 15 种配置，预热 1 次，计时 3 次，共 45 次 | 固定线性迭代上限和两种容差，只将 GMRES 重启长度改成 500 |
+| m100 | 可选，沿用 main 的配置和重复数，重启长度改成 100 | 检查排序对重启长度的敏感性 |
+
+主实验使用平坦初值、FP64、GMRES(50)、线性容差 0.01、单个线性系统上限 1000 次、
+潮流失配上限 1e-8。CPU 测 KLU、ILU(0)+RCM、一跳和两种静态 Cap64。GPU 测
+ILU(0)+RCM、一跳、完整两跳、预算版 Gain、Loss、Cost 和下列四种 Cap64。
+
+13659 母线的主实验可能在第 4 个 Newton 系统达到 1000 次上限。即使如此，
+脚本仍会执行独立的 `m500` 组。各组按自身的重复次数汇总，不用长重启结果替换主实验。
+查看 `*.steps.csv` 的 `cycle_lengths` 和 `cycle_residuals` 可对照每轮后的真相对残差。
+主实验的重复次数和预热次数可用 `REPS`、`WARMUP` 覆盖，长重启组单独使用
+`LONG_REPS`、`LONG_WARMUP`，分项组使用 `PROFILE_REPS`、`PROFILE_WARMUP`。
+
+| `method/variant` | 首个线性系统 | 之后的线性系统 |
+|---|---|---|
+| `cap64/default` | 静态混合拟合 | 复用布局，重算系数 |
+| `loss/cap64_immediate` | 一跳拟合、动态选择、混合拟合 | 复用布局，重算系数 |
+| `cap64/delayed` | 结构确定后先用一跳 | 第二步换混合布局，逐步重算系数 |
+| `loss/cap64` | 一跳求解与动态选择可重叠 | 第二步换混合布局，逐步重算系数 |
+
+每组先查 `failures.csv`、`state-checks.csv`，再看 `summary.csv` 和
+`cap64-pairs.csv`。后者按相同启用时机计算动态时间中位数除以静态时间中位数。
+只有全组通过检查且每步工作匹配时才输出比值。失配或单步迭代超限的任务会保留日志，
+不影响后续算例。驱动退出码为零仍需查看 `status.csv` 中各组的失败数。
+若 `reference_review=1`，说明某次解相对公共参考的相角或幅值差超过 1e-8，
+需另行复核。静态和动态的配对比较直接检查同一启用时机下的电压差。
+
+**先回传 `runs/final-XXXXXXXX-index.tar.gz`**。其中保留版本信息、作业日志、统计、
+逐步计时与电压差检查。每个网络的 `runs/final-XXXXXXXX-case*.tar.gz` 另含原始电压、
+末步拟合和逆矩阵。完整包先留在服务器上，排查差异时按网络回传。构建或校验失败时
+也会尝试保存索引包。可在本地终端用实际用户名和文件名下载。
+
+```bash
+scp login@nash.ensimag.fr:GPU_project/runs/final-XXXXXXXX-index.tar.gz .
+```
+
+只需补跑部分任务时可用以下独立命令，每次创建新目录。指定 `CASES` 并省略阶段时，
+脚本会对所选全部网络运行主实验和分项测试。若含 13659 母线，还会为它运行长重启组。
+
+```bash
+bash scripts/final.sh --plan
+bash scripts/final.sh check
+CASES="case9241pegase case13659pegase" bash scripts/final.sh main
+bash scripts/final.sh profile
+bash scripts/final.sh m500
+CASES="case1354pegase case2869pegase" bash scripts/final.sh m100
+```
+
+## 早期实验与可选补充
+
+以下保留早期独立试跑、扩展和分析命令。执行最后一轮无需重跑这些套件。
+
+### 最初试验组
 
 在登录节点的 Bash 中执行。若仓库内有自己的修改，先用 `git status --short` 检查并保存。
 
@@ -33,7 +106,7 @@ scp login@nash.ensimag.fr:GPU_project/runs/first-XXXXXXXX.tar.gz .
 
 如果学校需要额外的 Kerberos 登录选项，使用日常可用的 scp 或 SFTP 配置。
 
-## 试跑通过后再做正式实验
+## 早期基准与扩展实验
 
 以下命令使用首轮已编译的程序。从登录节点仓库根目录执行，每次重新登录时恢复
 环境。正式实验按网络分开提交，避免单个作业超时丢掉其他网络的数据。
@@ -138,7 +211,7 @@ srun --gres=shard:1 --cpus-per-task=4 --mem=4G \
 工具说明见 [Nsight Systems](https://docs.nvidia.com/nsight-systems/UserGuide/index.html)
 和 [Nsight Compute CLI](https://docs.nvidia.com/nsight-compute/NsightComputeCli/index.html)。
 
-## 正式结果怎么发回
+## 早期独立任务如何打包
 
 等相关作业结束后，保留 `runs/report/` 下的原始文件。每组压缩一次，方便分批发送。
 如有作业超时，没有生成完整汇总，也把已有输出和相应的 Slurm 日志一起发回。

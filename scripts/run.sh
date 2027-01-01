@@ -14,7 +14,10 @@ case "$suite" in
     main|ablations|sensitivity) ;;
     scaling) cases="case1354pegase case9241pegase"; backends=cpu ;;
     profile) cases="case118 case1354pegase"; reps=1; warm=1 ;;
-    *) die "Usage: bash scripts/run.sh {smoke|validate|shapes|main|ablations|sensitivity|scaling|profile} [OUT]" ;;
+    final|final-m100) reps=5 ;;
+    final-m500) cases=case13659pegase; reps=3; warm=1 ;;
+    final-profile) cases="case1354pegase case9241pegase"; backends=gpu; reps=1; warm=1 ;;
+    *) die "Usage: bash scripts/run.sh {smoke|validate|shapes|main|ablations|sensitivity|scaling|profile|final|final-m100|final-m500|final-profile} [OUT]" ;;
 esac
 (( $# <= 2 )) || die "Expected suite and optional output directory"
 out=${2:-runs/$suite-${SLURM_JOB_ID:-$(date -u +%Y%m%dT%H%M%SZ)}}
@@ -84,6 +87,29 @@ controls() {
     add_job ilu solve "${v}_rcm" --rcm "$@"
     for method in one two cost loss gain mapped; do add_job "$method" solve "$v" "$@"; done
 }
+cap64_controls() {
+    local method restart=50
+    case $suite in
+        final-m100) restart=100 ;;
+        final-m500) restart=500 ;;
+    esac
+    local common=(--eta 0.01 --restart "$restart" --limit 1000)
+    if [[ $suite == final-profile ]]; then common+=(--profile); fi
+    add_job one solve default "${common[@]}"
+    add_job ilu solve default_rcm --rcm "${common[@]}"
+    add_job cap64 solve default "${common[@]}"
+    add_job cap64 solve delayed --delay "${common[@]}"
+    if [[ $device == cpu ]]; then
+        add_job klu solve default "${common[@]}"
+    else
+        for method in two gain loss cost; do add_job "$method" solve default "${common[@]}"; done
+        # Reproduce the third round's dynamic Cap64: positive loss, relaxed
+        # budgets, same dimension caps. Keep both timings of the first fit.
+        local dynamic=(--bw 1000000 --bn 1000000 --pmax 64 --qmax 32)
+        add_job loss solve cap64 "${dynamic[@]}" "${common[@]}"
+        add_job loss solve cap64_immediate --immediate "${dynamic[@]}" "${common[@]}"
+    fi
+}
 for grid in "${grids[@]}"; do
     for device in "${devices[@]}"; do
         case "$suite" in
@@ -100,6 +126,7 @@ for grid in "${grids[@]}"; do
                 [[ $device == cpu ]] || continue
                 add_job gain shapes default ;;
             main) controls default ;;
+            final|final-m100|final-m500|final-profile) cap64_controls ;;
             sensitivity)
                 controls tight --eta 1e-4
                 controls adaptive --adaptive
@@ -208,7 +235,7 @@ if (( uses_gpu )) && [[ -x $query ]]; then
     "$query" >> "$out/environment.txt" 2>&1 || die "CUDA device query failed. See $out/environment.txt and check the Slurm GPU allocation."
 fi
 index=0
-missing=0
+driver_errors=0
 while IFS=, read -r tag grid device method mode variant r flags; do
     if [[ $tag == tag ]]; then continue; fi
     read -ra args <<< "$flags"
@@ -220,15 +247,17 @@ while IFS=, read -r tag grid device method mode variant r flags; do
         ${args[@]+"${args[@]}"} </dev/null > "$out/$tag.log" 2>&1 || code=$?
     echo "$tag,$code" >> "$out/exits.csv"
     if (( code != 0 )); then echo "Exit $code, see $out/$tag.log" >&2; fi
-    if [[ ! -s "$out/$tag.csv" ]]; then missing=$((missing+1)); fi
+    if (( code > 1 )) || [[ ! -s "$out/$tag.csv" ]] || ! awk 'END {exit NR!=2}' "$out/$tag.csv"; then
+        driver_errors=$((driver_errors+1))
+    fi
 done < "$out/plan.csv"
 if command -v python3 >/dev/null; then
     case "$suite" in
         smoke) python3 scripts/summarize.py "$out" --strict --compare-smoke ;;
-        validate) python3 scripts/summarize.py "$out" --strict ;;
+        validate|shapes) python3 scripts/summarize.py "$out" --strict ;;
         *) python3 scripts/summarize.py "$out" ;;
     esac
 else
     echo "To summarize later, run python3 scripts/summarize.py \"$out\""
 fi
-(( missing == 0 )) || die "Missing $missing output files. Inspect the logs."
+(( driver_errors == 0 )) || die "$driver_errors abnormal exits or missing trial records. Inspect the logs."

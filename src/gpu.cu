@@ -136,21 +136,23 @@ struct Batch {
     std::vector<Group> groups;
     Fits raw;
     bool screen;
-    Batch(const Grid& g,const Pattern& f,const Choice& c,bool test,const Options& o,const Stream& s)
-        :host(g,f,c.mask,test,o.separatePQ),initial(host.tiles.size()),raw(host.tiles.size()),screen(test) {
+    Batch(const Grid& g,const Pattern& f,const Choice& c,bool selecting,const Options& o,const Stream& s)
+        :host(g,f,c.mask,selecting && o.screens(),o.separatePQ),initial(host.tiles.size()),
+         raw(host.tiles.size()),screen(selecting && o.screens()) {
         z.init(host.z,s,o.library?0:o.nu);
         tiles.put(host.tiles,s); rows.put(host.rows,s); entries.put(host.entries,s);
         slots.put(host.slots,s); extra.put(host.extra,s);
         auto n=host.tiles.size();
-        loss.alloc(n); gain.alloc(n); trial.alloc(n); flags.alloc(n);
-        if(test) {
+        loss.alloc(n); gain.alloc(n); flags.alloc(n);
+        if(selecting) trial.alloc(n);
+        if(screen) {
             cp.put(f.cp,s); crow.put(f.row,s); cpos.put(f.pos,s);
             if(o.split) residual.alloc(host.nr);
         }
         std::map<std::pair<int,int>,Ints> buckets;
         for(int i=0;i<int(n);++i) {
             Tile t=host.tiles[i];
-            if(t.p>64 || t.q>32) {initial[i]=1; continue;}
+            if(!fitsTile(t.p,t.q)) {initial[i]=1; continue;}
             buckets[{t.p<=32?32:64,o.exactWidths?t.q:8*((t.q+7)/8)}].push_back(i);
         }
         Ints order;
@@ -166,6 +168,7 @@ struct Batch {
     }
     void fit(const double* dj,const CSR& j,const Pattern& f,const Options& o,
              const Stream& s,Step& step) {
+        step.oversize+=host.oversize;
         flags.put(initial,s);
         std::unique_ptr<Event> before,after;
         if(o.profile) {
@@ -177,7 +180,8 @@ struct Batch {
         check(cudaGetLastError());
         if(after) after->mark(s);
         Ints bad; flags.get(bad,s); loss.get(raw.loss,s); gain.get(raw.gain,s);
-        trial.get(raw.trial,s); s.wait();
+        if(trial.p) trial.get(raw.trial,s);
+        s.wait();
         if(o.profile) step.deviceFit=(std::isnan(step.deviceFit)?0:step.deviceFit)+after->since(*before);
         if(std::find(bad.begin(),bad.end(),1)==bad.end()) return;
         auto repair=Clock::now();
@@ -188,17 +192,25 @@ struct Batch {
             local_cpu(i,host,f,j,raw);
             ++step.fallback;
         }
-        z.val.put(host.z.val,s); loss.put(raw.loss,s); gain.put(raw.gain,s); trial.put(raw.trial,s);
+        z.val.put(host.z.val,s); loss.put(raw.loss,s); gain.put(raw.gain,s);
+        if(trial.p) trial.put(raw.trial,s);
         s.wait();
         step.repair+=ms(repair);
     }
 };
 struct Interval {Event a,b;};
+// Fixed supports need no selection stream, sort workspace or fork/join events.
+struct Selection {
+    Stream stream;
+    Event fork,done,joined;
+    std::unique_ptr<DeviceSelector,decltype(&drop_selector)> selector;
+    Selection(const Pattern& f,const Options& o):selector(new_selector(f,o,stream),drop_selector) {}
+};
 struct GPU final:Engine {
     const Grid& g;
     Options o;
     int n;
-    Stream stream,selection;
+    Stream stream;
     Handles h;
     Matrix J,diagonal;
     std::unique_ptr<Pattern> f;
@@ -206,12 +218,11 @@ struct GPU final:Engine {
     std::unique_ptr<Batch> batch;
     std::unique_ptr<LibraryProduct> lib;
     std::unique_ptr<GpuIlu,decltype(&drop_ilu)> ilu{nullptr,drop_ilu};
-    std::unique_ptr<DeviceSelector,decltype(&drop_selector)> selector{nullptr,drop_selector};
+    std::unique_ptr<Selection> selection;
     Fits scores;
     Vec initialTrial;
     bool pending=false,mixed=false,window=false;
     int levels=0;
-    Event forkEvent,selDone,joined;
     std::vector<std::unique_ptr<Interval>> events;
     Dev<double> rhs,dx,r,V,tmp,scratch,col,second;
     double bnorm=0,slope=na;
@@ -227,7 +238,8 @@ struct GPU final:Engine {
         }
     }
     ~GPU() override {
-        cudaStreamSynchronize(stream); cudaStreamSynchronize(selection);
+        cudaStreamSynchronize(stream);
+        if(selection) cudaStreamSynchronize(selection->stream);
     }
     void system(const CSR& j,Step& s) {
         if(!J.n) {
@@ -236,10 +248,11 @@ struct GPU final:Engine {
         }
         auto t=Clock::now(); J.val.put(j.val,stream); stream.wait(); s.transfer+=ms(t);
     }
-    void construct_batch(bool test,Step& s) {
+    void construct_batch(Step& s) {
         auto t=Clock::now();
         lib.reset(); batch.reset();
-        batch=std::make_unique<Batch>(g,*f,*current,test,o,stream);
+        batch=std::make_unique<Batch>(g,*f,*current,o.selects() && !mixed,o,stream);
+        ++s.layouts;
         if(o.library && o.mode!="fit") {
             lib=std::make_unique<LibraryProduct>(); lib->init(h.sp,batch->z,V.p,tmp.p);
         }
@@ -254,22 +267,24 @@ struct GPU final:Engine {
     }
     void begin_selection() {
         auto& a=*batch;
-        forkEvent.mark(stream); window=true;
-        check(cudaStreamWaitEvent(selection,forkEvent.e,0));
-        if(a.screen && o.split) launch_screen(a.view(J.val.p),int(a.host.tiles.size()),selection);
+        auto& branch=*selection;
+        branch.fork.mark(stream); window=true;
+        check(cudaStreamWaitEvent(branch.stream,branch.fork.e,0));
+        if(a.screen && o.split) launch_screen(a.view(J.val.p),int(a.host.tiles.size()),branch.stream);
         check(cudaGetLastError());
-        start_selection(selector.get(),a.loss.p,a.trial.p);
-        selDone.mark(selection); pending=true;
+        start_selection(branch.selector.get(),a.loss.p,a.trial.p);
+        branch.done.mark(branch.stream); pending=true;
     }
     void finish(Step& s) {
         if(!pending) return;
-        next=std::make_unique<Choice>(finish_selection(selector.get(),*f));
-        selection.wait();
-        s.select=selDone.since(forkEvent);
+        auto& branch=*selection;
+        next=std::make_unique<Choice>(finish_selection(branch.selector.get(),*f));
+        branch.stream.wait();
+        s.select=branch.done.since(branch.fork);
         if(o.split && batch->screen) {
             Ints bad;
-            batch->flags.get(bad,selection);
-            batch->trial.get(batch->raw.trial,selection); selection.wait();
+            batch->flags.get(bad,branch.stream);
+            batch->trial.get(batch->raw.trial,branch.stream); branch.stream.wait();
             require(std::count(bad.begin(),bad.end(),1)==s.fallback,"nonfinite split screen");
             scores=combine(g,batch->host,batch->raw,o.separatePQ);
         }
@@ -278,9 +293,14 @@ struct GPU final:Engine {
     }
     void join(Step& s) override {
         if(window) {
-            check(cudaStreamWaitEvent(stream,selDone.e,0)); joined.mark(stream);
+            auto& branch=*selection;
+            check(cudaStreamWaitEvent(stream,branch.done.e,0)); branch.joined.mark(stream);
             finish(s); stream.wait();
-            s.join=joined.since(forkEvent); window=false;
+            s.join=branch.joined.since(branch.fork); window=false;
+            // Charge the same selection teardown to both dynamic schedules.
+            auto t=Clock::now();
+            selection.reset();
+            s.symbolic+=ms(t);
         } else stream.wait();
         if(o.profile) {
             for(auto& e:events) s.apply+=e->b.since(e->a);
@@ -295,19 +315,19 @@ struct GPU final:Engine {
         if(!f) {
             auto t=Clock::now();
             f=std::make_unique<Pattern>(g,j,o);
-            current=std::make_unique<Choice>(*f,o.method=="two");
-            if(o.selects()) selector.reset(new_selector(*f,o,selection));
+            current=initial_choice(*f,o,next);
+            if(o.selects()) selection=std::make_unique<Selection>(*f,o);
             s.symbolic+=ms(t);
-            construct_batch(o.screens(),s);
+            construct_batch(s);
         } else if(next) {
-            current=std::move(next); mixed=true; selector.reset(); construct_batch(false,s);
+            current=std::move(next); mixed=o.selects(); construct_batch(s);
         }
         factor(j,s);
         if(!mixed && o.selects()) {
             begin_selection();
             if(!o.overlap || o.immediate) finish(s);
             if(o.immediate) {
-                current=std::move(next); mixed=true; construct_batch(false,s); factor(j,s);
+                current=std::move(next); mixed=true; construct_batch(s); factor(j,s);
             }
         }
     }

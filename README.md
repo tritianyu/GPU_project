@@ -2,10 +2,11 @@
 
 本项目包含独立的 Overleaf 稿件 [report/main.tex](report/main.tex)、六个
 [MATPOWER 算例](data/README.md)、C++17 顺序基准和单卡 CUDA 实现。
-论文里的主方法对应 `--method gain`。当前交付为源码，尚未编译、运行或测量性能。
-报告中的数值例子来自数学推导。
+主方法为静态 `--method cap64`。它用约化电网和母线类型确定各局部 QR 的尺寸，
+把能放入 64 行、32 列内核的任务扩展到两跳。求解期间复用稀疏结构，每步重算系数。
+[论文 PDF](report/report.pdf) 中的 GPU 先导数据来自原动态版本。
 
-## 已有仓库和 gpu_deps 环境时，先跑这一组
+## 在 Nash 跑最后一轮 Cap64 实验
 
 在 Nash 登录节点执行以下命令。若服务器上有未提交的 README 修改，请先保留副本或用
 `git stash push -- README.md` 保存，再更新仓库。
@@ -14,14 +15,17 @@
 cd ~/GPU_project
 git pull --ff-only origin main
 micromamba activate gpu_deps
-bash scripts/first.sh
+bash scripts/final.sh
 ```
 
-脚本编译到 `build-nash/`，一次申请一个 GPU shard、4 个 CPU 和 4G 内存，依次运行
-模型检查、CPU/GPU 一致性检查和 118、300 母线的小规模对照。默认算力为 7.5，
-其他型号可用 `PF_ARCH=86 bash scripts/first.sh` 等命令覆盖。已有其他编译目录可以保留。
-最后一行给出 `runs/first-XXXXXXXX.tar.gz` 的实际文件名。编译或检查失败时也保留日志。
-这组数据只用于检查，报告的正式计时另跑。
+脚本编译到 `build-nash/`，用 `srun` 申请一个 GPU shard、4 个 CPU 和 4G 主机内存。
+默认计算能力 7.5，可用 `PF_ARCH=86 bash scripts/final.sh` 覆盖。通过一致性检查后，
+六个网络各跑 15 种配置，每种计时 5 次。1354 和 9241 母线另跑 GPU 分项测试。
+对容易在短重启下停滞的 13659 母线，脚本自动另跑 GMRES(500)，保持每个系统
+1000 次迭代上限及原容差。需要单独重跑这一组时用 `bash scripts/final.sh m500`。
+比较耗时时分别查看 `main/` 和 `m500/`，保留主实验中所有不收敛的记录。
+先回传 `runs/final-XXXXXXXX-index.tar.gz`，各网络的完整压缩包留在服务器上供复核。
+只查看清单用 `bash scripts/final.sh --plan`，只编译和校验用 `bash scripts/final.sh check`。
 
 **[实验顺序、对应命令和结果回传](scripts/EXPERIMENTS.md)**。下面是首次安装和手动分步运行的说明。
 
@@ -167,6 +171,7 @@ srun --ntasks=1 --cpus-per-task=4 --mem=4G bash scripts/run.sh scaling
 
 | 参数 | 含义 |
 |---|---|
+| cap64 | 静态尺寸规则，首步使用混合支撑。加 `--delay` 则首步只用一跳，第二步启用预先确定的混合支撑 |
 | gain | 在初始一跳 QR 后按每单位附加 QR 工作量的试探收益排序，在工作量和存储预算内截取最长前缀 |
 | one / two | 从首步开始固定一跳或完整两跳，完整两跳忽略选择上限 |
 | loss / cost | 按一跳损失除以附加工作量排序，或在正试探收益中优先选择低成本任务 |
@@ -176,7 +181,12 @@ srun --ntasks=1 --cpus-per-task=4 --mem=4G bash scripts/run.sh scaling
 | ilu | ILU(0)，可加 `--rcm` 以母线为单位重排，CUDA 按依赖层逐层执行 |
 | klu | 单线程 SuiteSparse KLU，复用符号分析，每步重做数值分解并检查真残差 |
 
-默认 `--bw 1 --bn 0.25` 分别表示可额外使用一跳 QR 模型工作量的 100%
+动态 Cap64 对照沿用 `--method loss --bw 1000000 --bn 1000000 --pmax 64 --qmax 32`，
+仅保留一跳损失为正的可扩展母线。加 `--immediate` 则首步筛选后立即重做混合拟合。
+静态 Cap64 固定尺寸上限，不读取数值评分，不受 `--bw` 或 `--bn` 限制。
+单独调用程序且省略 `--method` 时仍运行旧版 `gain`。
+
+对用预算筛选的算法，默认 `--bw 1 --bn 0.25` 分别表示可额外使用一跳 QR 模型工作量的 100%
 和一跳系数槽位的 25%。工作量以三倍浮点操作数计成整数。候选尺寸默认
 `--pmax 64 --qmax 32`。同分按输入母线次序处理。选中模式从第二个
 Newton 系统开始使用，各步重新拟合系数。`--immediate` 在首步立即重做
@@ -191,7 +201,7 @@ Newton 系统开始使用，各步重新拟合系数。`--immediate` 在首步�
 算例为常功率注入，索引为 32 位。非线性停止条件为无穷范数不超过 1e-8，
 最多 20 步，Armijo 搜索最多减半 12 次。内层使用 FP64、右预条件 GMRES(50)、
 两遍经典 Gram–Schmidt 和显式真残差，默认相对容差 1e-2、500 次迭代上限。
-失败时保留最后的状态和原因，不切换到另一个求解器。
+最后一轮对所有配置显式设置 `--limit 1000`。失败时保留最后的状态和原因，不切换到另一个求解器。
 
 ## 实现与计时边界
 
@@ -204,7 +214,7 @@ Newton 系统开始使用，各步重新拟合系数。`--immediate` 在首步�
   两类都最多 32 列。超出尺寸或出现异常时，CPU 重算异常任务并回传修复后的系数数组。
   这部分可能占完整两跳对照的大量时间。
 - [select.cu](src/select.cu) 在 GPU 做稳定基数排序和双预算前缀扫描。
-  [gpu.cu](src/gpu.cu) 管理两个流、cuBLAS 和 cuSPARSE。GPU 上保留基向量，
+  [gpu.cu](src/gpu.cu) 仅在动态筛选时创建第二个流和排序工作区。GPU 上保留基向量，
   每个 Arnoldi 步把一列 Hessenberg 数据和范数传回 CPU。主机汇总损失和收益。
   Jacobi 的小逆块由 CPU 生成并上传。[ilu.cu](src/ilu.cu) 在设备端分解和求解。
 - `solve` 计完整潮流时间，`linear` 只解初始系统，`fit` 只构造初始预条件器。
@@ -213,6 +223,11 @@ Newton 系统开始使用，各步重新拟合系数。`--immediate` 在首步�
   首次乘积偏差、重启长度、工作量、填充、实际收益和上界。`setup_ms` 是
   `symbolic_ms + fit_ms + select_ms` 的累计值。传入 J 和右端另记 `transfer_ms`。
   `fallback_ms` 包含在 `fit_ms` 内。异步阶段有重叠，比较总时间应使用 `total_ms`。
+  `layouts` 统计新建的稀疏布局，`oversize` 统计各次拟合中超出尺寸的任务，
+  `fallback` 统计实际 GPU 回退，含数值异常。动态立即启用时首步有两次拟合。
+  `cycle_lengths` 与 `cycle_residuals` 分别记录每轮长度和更新后的真相对残差。
+  `summary.csv` 中 `cgs2_flops` 和 `basis_bytes` 是按实际周期推算的正交化工作量
+  和按重启参数分配的基向量字节数。二者均不代表实测的 DRAM 流量。
 - `--profile` 开启 GPU 应用计时和规则 QR 批次的 `device_fit_ms`，并导出最后一次
   成功计时的末次拟合矩阵及局部信息。`join_ms` 从分流到汇合，比较融合与拆分时
   还需计入分流之前的拟合时间。`sampled_bytes` 是步骤结束时相对空闲显存的变化，

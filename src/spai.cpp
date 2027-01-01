@@ -81,10 +81,24 @@ Pattern::Pattern(const Grid& g,const CSR& j,const Options& o) {
     };
     bw=budget(o.bw,w0,sumw); bn=budget(o.bn,n0,sumn);
 }
-Choice::Choice(const Pattern& f,bool full):mask(f.nbus) {
-    if(full) for(int b=0;b<f.nbus;++b) if(f.info[b].n) {
-        mask[b]=1; usedW+=f.info[b].w; usedN+=f.info[b].n;
+Choice::Choice(const Pattern& f,Support support):mask(f.nbus) {
+    if(support==Support::One) return;
+    for(int b=0;b<f.nbus;++b) {
+        const auto& m=f.info[b];
+        if(!m.n || (support==Support::Cap64 && !fitsTile(m.p2,m.q2))) continue;
+        mask[b]=1; usedW+=m.w; usedN+=m.n;
     }
+}
+std::unique_ptr<Choice> initial_choice(const Pattern& f,const Options& o,
+                                       std::unique_ptr<Choice>& next) {
+    // Both backends use exactly the same structural decision. No Jacobian
+    // values, trial residuals, numerical cutoffs or global fill budget enter it.
+    if(o.method=="cap64") {
+        auto fixed=std::make_unique<Choice>(f,Support::Cap64);
+        if(!o.delay) return fixed;
+        next=std::move(fixed);
+    }
+    return std::make_unique<Choice>(f,o.method=="two"?Support::Two:Support::One);
 }
 void Choice::reject(const Pattern& f,const Fits& fit,int j) {
     lambda=fit.trial[j]/f.info[j].w; mu=fit.trial[j]/f.info[j].n;
@@ -155,6 +169,7 @@ Layout::Layout(const Grid& g,const Pattern& f,const Ints& mask,bool screen,bool 
                 int slot=dest[i]++;
                 z.col[slot]=g.off[b]+h; slots.push_back(slot);
             }
+            if(!fitsTile(a.p,a.q)) ++oversize;
             tiles.push_back(a);
         }
     }
@@ -281,6 +296,7 @@ void stats(const Pattern& f,const Choice& c,const Fits& r,bool mixed,Step& s) {
         s.nsel+=chosen; s.loss+=r.loss[i]-r.gain[i]; s.gain+=r.gain[i];
         if(!m.eligible) continue;
         ++s.eligible;
+        if(!mixed) continue;  // dual bounds apply only to budgeted selection
         double u=chosen?r.gain[i]:r.loss[i];
         sum+=u; workbound+=std::max(0.,u-c.lambda*m.w);
         storagebound+=std::max(0.,u-c.mu*m.n);
@@ -321,7 +337,7 @@ void profile_shapes(const Grid& g,const CSR& j,const Options& o,const std::strin
         double omitted=0,loss=0;
         for(int i=0;i<f.nbus;++i) {
             const auto& a=f.info[i];
-            large+=a.p1>64||a.q1>32;
+            large+=!fitsTile(a.p1,a.q1);
             if(a.q1==a.q2) continue;
             ++all; loss+=r.loss[i];
             if(a.p2<=2*q && a.q2<=q) ++allowed;
@@ -334,7 +350,7 @@ void profile_shapes(const Grid& g,const CSR& j,const Options& o,const std::strin
 }
 void validate_patterns(const Grid& g,const CSR& j,const Options& o,const std::string& path) {
     Pattern f(g,j,o);
-    Choice base(f),both(f,true);
+    Choice base(f),both(f,Support::Two);
     Layout a(g,f,base.mask,true,false),b(g,f,both.mask,false,false);
     Fits l(f.nbus),r(f.nbus);
     fit_cpu(a,f,j,l,1); fit_cpu(b,f,j,r,1);

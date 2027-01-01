@@ -1,5 +1,10 @@
 #pragma once
 namespace pf {
+// Shared by the CPU pattern builder and the CUDA QR dispatcher.
+inline constexpr int maxTileRows = 64, maxTileCols = 32;
+inline bool fitsTile(int rows, int cols) {
+    return rows <= maxTileRows && cols <= maxTileCols;
+}
 // All indices 0-based. One record for a bus block, compactly packed layouts.
 struct Tile {
  int p, q, d, q1;    // iff q>q1, old columns first

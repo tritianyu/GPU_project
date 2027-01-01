@@ -1,5 +1,16 @@
 # Running the comparison
 
+For the Cap64 campaign, activate `gpu_deps` on the Nash login node and run
+`bash scripts/final.sh`. The driver builds, verifies CPU and CUDA support
+selection and runs each grid in its own Slurm allocation. Use
+`bash scripts/final.sh --plan` to print the workload without a build or GPU.
+The `main` phase of this driver uses the `final` suite below. The older suite
+named `main` remains available for reproducing the earlier experiment.
+The default driver also runs a separate `m500` phase on the 13,659-bus grid.
+Use `bash scripts/final.sh m500` to repeat just that phase after preflight.
+It retains the 1,000-step limit and both tolerances. The `main` phase still
+records failures at restart 50. Never pool these timing groups.
+
 For the complete Nash workflow see [the experiment checklist](EXPERIMENTS.md).
 The one-command pilot builds in `build-nash`. Set `export BIN=build-nash/pfbench`
 before the commands below if you used that build.
@@ -56,6 +67,10 @@ conclusion. A converged residual alone cannot distinguish multiple roots.
 
 | Suite | Coverage | Default cases | Timed repetitions / warm-ups |
 |---|---|---|---|
+| `final` | Five CPU and ten GPU configurations including four GPU Cap64 schedules | all six | 5 / 3 |
+| `final-profile` | Instrumented runs of the ten GPU configurations | 1354, 9241 | 1 / 1 |
+| `final-m100` | Same as final, with restart length 100 | all six | 5 / 3 |
+| `final-m500` | Same 15 controls at restart 500, stored separately | 13659 | 3 / 1 |
 | `validate` | CPU local consistency, PV-to-PQ map rebuild, small oracle solve | 118, 300 | 1 / 0 |
 | `smoke` | CPU and GPU first fit with diagnostics, then a full solve | 118 | 1 / 0 |
 | `shapes` | Sizes at both radii, one-hop fit and loss excluded by each cap | all six | 1 / 0 |
@@ -117,8 +132,8 @@ both summary files automatically when available. Substitute the actual output
 directory in `python3 scripts/summarize.py runs/main-12345` to rebuild them later, including
 after a scheduler interruption.
 
-* `failures.csv` lists missing runs, unsuccessful solves, malformed records,
-  abnormal exits and solves exceeding the final mismatch tolerance of
+* `failures.csv` lists missing runs, unsuccessful solves, failed warm-ups,
+  malformed records, abnormal exits, invalid linear residuals and solves exceeding the final mismatch tolerance of
   `1e-8`. Review failures before comparing timings.
 * `summary.csv` gives the expected and successful counts per variant.
   Each metric is the median across all planned repetitions, with
@@ -129,10 +144,56 @@ after a scheduler interruption.
 * `S_alg` divides the matched sequential median by the GPU median for the
   same SPAI variant. `R_solver` uses the fastest successful reference median
   among the included CPU KLU and ILU(0) orderings with matching start and
-  forcing policy. The chosen reference is recorded. Keep all three CPU
-  controls for the report. Both ratios exclude zero-step solves. Check the
-  final states before reporting either ratio.
+  forcing policy. The final suite uses KLU and reordered ILU(0).
+  Both ratios exclude zero-step solves.
+* For Cap64 runs, `state-checks.csv` records maximum absolute differences in
+  angles (modulo a full turn) and free magnitudes against one converged state,
+  preferring CPU KLU. A missing state or a difference above `1e-8` flags a run
+  for review and suppresses `S_alg` and `R_solver` for that group.
+  `cap64-pairs.csv` compares the dynamic and static median times separately
+  for each activation schedule. The ratio requires complete, unprofiled
+  groups, full selection of the eligible buses after activation, equal slot
+  counts, GMRES cycle lengths per step, and matching backtracks. All states
+  within a pair are compared with its first static result to within `1e-8`.
+  The separate `reference_review` flag preserves any warning against the
+  common reference, which can stop at a slightly different voltage.
+  Values above one favor static construction. Per-trial step sums include
+  `layouts`, `oversize`, `fallback` and phase timings. The fields `selected`,
+  `eligible`, `nnz`, `fill`, `gain`, `loss` and `ratio` refer to the final fit.
+* `cycle_residuals` stores the true relative residual at each completed
+  cycle, in the order of `cycle_lengths`. For successful iterative solves,
+  `basis_bytes` gives the allocated FP64 basis size and `cgs2_flops` models
+  four basis passes per Arnoldi step. Neither is a hardware counter.
 * For scaling, `S_a`, `efficiency` and `cost_ms` use the CPU numerical
   `fit_ms` field at one and at the requested number of threads. The profiled
   `device_fit_ms` is separate. Use unprofiled `solve` rows for end-to-end
   comparisons and the `*.steps.csv` files for the step-by-step analysis.
+
+## Reproducing the sequential restart check
+
+The report's Table 5 is a convergence check on one CPU. To repeat it after a
+Nash build, run the following from the repository root. This is optional.
+The default campaign already compares restart lengths 50 and 500. Exit 1
+with a solver record is expected for several short cycles. Inspect each
+last step's `valid`, `linear_rel`, `cycle_lengths` and `cycle_residuals`.
+
+```bash
+mkdir -p runs
+out=$(mktemp -d runs/restart-check-XXXXXXXX)
+srun --ntasks=1 --cpus-per-task=1 --mem=4G bash -eu -s -- "$out" <<'BASH'
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 BLIS_NUM_THREADS=1
+export LD_LIBRARY_PATH="$CONDA_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+for m in 50 100 200 300 400 500; do
+  for schedule in immediate delayed; do
+    flags=()
+    if [[ $schedule == delayed ]]; then flags=(--delay); fi
+    tag="cap64_${schedule}_m$m"
+    code=0
+    build-nash/pfbench --case data/case13659pegase.m --backend cpu --method cap64 \
+      "${flags[@]}" --restart "$m" --limit 1000 --eta 0.01 --tol 1e-8 \
+      --out "$1" --tag "$tag" || code=$?
+    if (( code > 1 )) || [[ ! -s "$1/$tag.csv" ]]; then exit 2; fi
+  done
+done
+BASH
+```

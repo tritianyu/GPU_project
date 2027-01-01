@@ -84,7 +84,7 @@ void check_reference_path() {
     Options opts;
     opts.method = "two";
     Pattern pattern(g, j, opts);
-    Choice full(pattern, true);
+    Choice full(pattern, Support::Two);
     Layout layout(g, pattern, full.mask, false, false);
     require(layout.z.ptr == ptr && layout.z.col == col && pattern.extra[0].empty() &&
             pattern.extra[1].empty(), "two-hop pattern crosses the reference bus");
@@ -102,7 +102,7 @@ void same_layout(const Layout& a, const Layout& b) {
     require(a.z.n == b.z.n && a.z.ptr == b.z.ptr && a.z.col == b.z.col &&
             a.slots == b.slots && a.rows == b.rows && a.nr == b.nr &&
             a.entries.size() == b.entries.size() && a.tiles.size() == b.tiles.size(),
-            "different one-hop layout after a cold rebuild");
+            "different layout after a cold rebuild");
     for (std::size_t k = 0; k < a.tiles.size(); ++k)
         if (fields(a.tiles[k]) != fields(b.tiles[k]))
             throw std::runtime_error("stale tile dimensions or offsets after PV switch");
@@ -164,20 +164,26 @@ void check_switch(const Grid& g, const Options& o) {
         require(k == old.ptr[i + 1], "switch dropped old Jacobian entries");
     }
     finite_differences(changed, x);
-    Options one = o;
-    one.method = "one";
-    const Pattern pa(changed, a, one), pfresh(fresh, f, one);
+    Options fixed = o;
+    fixed.method = "cap64";
+    const Pattern pa(changed, a, fixed), pfresh(fresh, f, fixed);
     require(pa.base == pfresh.base && pa.cp == pfresh.cp && pa.row == pfresh.row &&
             pa.pos == pfresh.pos, "stale one-hop pattern after PV switch");
     Ints mask(nb, 0);
-    const Layout la(changed, pa, mask, false, one.separatePQ);
-    const Layout lf(fresh, pfresh, mask, false, one.separatePQ);
+    const Layout la(changed, pa, mask, false, fixed.separatePQ);
+    const Layout lf(fresh, pfresh, mask, false, fixed.separatePQ);
     same_layout(la, lf);
     require(la.z.ptr == a.ptr && la.z.col == a.col,
             "one-hop slots must coincide with the new structural Jacobian");
+    const Choice cap(pa, Support::Cap64), reference(pfresh, Support::Cap64);
+    require(cap.mask == reference.mask && pa.extra == pfresh.extra,
+            "stale Cap64 pattern after PV switch");
+    const Layout mixed(changed, pa, cap.mask, false, fixed.separatePQ);
+    same_layout(mixed, Layout(fresh, pfresh, reference.mask, false, fixed.separatePQ));
+    require(mixed.oversize == la.oversize, "Cap64 changed the size exceptions");
     std::cout << "PV->PQ bus=" << g.ids[b] << " Qmax_MVAr=" << g.qmax_mvar(b)
               << " n_before=" << g.n << " n_after=" << changed.n
-              << " one_hop_nnz=" << la.z.val.size() << '\n';
+              << " one_hop_nnz=" << la.z.val.size() << " cap64_nnz=" << mixed.z.val.size() << '\n';
 }
 
 } // namespace pf

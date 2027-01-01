@@ -12,7 +12,8 @@ namespace fs=std::filesystem;
 namespace {
 const char* help=R"(pfbench --case data/case118.m [options]
   --backend cpu|gpu                       default cpu
-  --method gain|mapped|loss|cost|one|two|oracle|none|jacobi|block|ilu|klu
+  --method cap64|gain|mapped|loss|cost|one|two|oracle|none|jacobi|block|ilu|klu
+  --delay (cap64 only: use one hop on the first system)
   --mode solve|linear|fit|validate|switch|shapes
   --tag NAME --out runs --warmup 0 --repeat 1
   --restart 50 --limit 500 --outer 20 --eta 0.01 --tol 1e-8 --adaptive --case-start
@@ -60,6 +61,7 @@ Options parse(int argc,char** argv) {
         else if(k=="--exact-widths") o.exactWidths=true;
         else if(k=="--separate-pq") o.separatePQ=true;
         else if(k=="--immediate") o.immediate=true;
+        else if(k=="--delay") o.delay=true;
         else if(k=="--rcm") o.rcm=true;
         else if(k=="--profile") o.profile=true;
         else if(k=="--library") o.library=true;
@@ -78,12 +80,16 @@ Options parse(int argc,char** argv) {
             "split, serial, exact widths and library require GPU");
     require(!o.split||o.screens(),"split requires a screening method");
     require(!o.immediate||o.selects(),"immediate requires selection");
+    require(!o.delay||o.method=="cap64","--delay is only for static cap64");
+    require(o.method!="cap64"||(o.pmax==maxTileRows&&o.qmax==maxTileCols),
+            "cap64 uses the fixed CUDA tile limits 64 x 32");
     require(!o.rcm||o.method=="ilu","rcm requires ILU");
     require(!o.library||o.spai(),"library requires SPAI");
     require(o.repeat&&o.threads&&o.restart&&o.limit&&o.outer&&o.nu&&o.pmax&&o.qmax,
             "positive repetition count, dimensions and limits required");
     require(o.eta>0&&o.eta<1&&o.tol>0&&o.bw>=0&&o.bn>=0,"invalid tolerances or budgets");
-    if(o.tag.empty()) o.tag=fs::path(o.file).stem().string()+"_"+o.backend+"_"+o.method+"_"+o.mode;
+    if(o.tag.empty()) o.tag=fs::path(o.file).stem().string()+"_"+o.backend+"_"+o.method+
+        (o.delay?"_delayed_":"_")+o.mode;
     for(unsigned char c:o.tag) require(std::isalnum(c)||c=='_'||c=='-'||c=='.',"invalid tag");
     return o;
 }
@@ -190,8 +196,8 @@ Trial execute(const Grid& g,const Options& o,const std::string& prefix,bool save
 struct Writer {
     std::ofstream summary,steps,state;
     explicit Writer(const std::string& p):summary(p+".csv"),steps(p+".steps.csv"),state(p+".state.csv") {
-        summary<<std::setprecision(17)<<"case,backend,method,tag,mode,run,status,total_ms,newton,gmres,setup_ms,apply_ms,applications,final_mismatch,reason\n";
-        steps<<std::setprecision(17)<<"run,k,valid,before,after,eta,linear_rel,rho_b,alpha,halvings,gmres,cycles,checks,applications,nnz,levels,eligible,selected,fallback,loss,gain,bound,ratio,work,fill,assembly_ms,symbolic_ms,fit_ms,device_fit_ms,select_ms,join_ms,apply_ms,linear_ms,host_wait_ms,transfer_ms,sampled_bytes,step_ms,fallback_ms,cycle_lengths\n";
+        summary<<std::setprecision(17)<<"case,backend,method,tag,mode,run,status,total_ms,newton,gmres,setup_ms,apply_ms,applications,final_mismatch,reason,restart,limit,n\n";
+        steps<<std::setprecision(17)<<"run,k,valid,before,after,eta,linear_rel,rho_b,alpha,halvings,gmres,cycles,checks,applications,nnz,levels,eligible,selected,fallback,loss,gain,bound,ratio,work,fill,assembly_ms,symbolic_ms,fit_ms,device_fit_ms,select_ms,join_ms,apply_ms,linear_ms,host_wait_ms,transfer_ms,sampled_bytes,step_ms,fallback_ms,cycle_lengths,layouts,oversize,cycle_residuals\n";
         state<<std::setprecision(17)<<"run,bus,theta,vm\n";
         require(summary&&steps&&state,"cannot open CSV output");
     }
@@ -209,6 +215,8 @@ struct Writer {
                  <<','<<a.join<<','<<a.apply<<','<<a.linearTime<<','<<a.hostWait<<','<<a.transfer
                  <<','<<a.peak<<','<<a.elapsed<<','<<a.repair<<',';
             for(size_t i=0;i<a.lengths.size();++i) steps<<(i?" ":"")<<a.lengths[i];
+            steps<<','<<a.layouts<<','<<a.oversize<<',';
+            for(size_t i=0;i<a.cycleResiduals.size();++i) steps<<(i?" ":"")<<a.cycleResiduals[i];
             steps<<'\n';
         }
         std::string reason=t.failure;
@@ -216,7 +224,8 @@ struct Writer {
         const char* status=reason.empty()?"ok":"failed";
         summary<<fs::path(o.file).stem().string()<<','<<o.backend<<','<<o.method<<','<<o.tag<<','
                <<o.mode<<','<<run<<','<<status<<','<<t.total<<','<<t.accepted<<','<<it<<','<<setup
-               <<','<<apply<<','<<apps<<','<<t.finalMismatch<<','<<reason<<'\n';
+               <<','<<apply<<','<<apps<<','<<t.finalMismatch<<','<<reason
+               <<','<<o.restart<<','<<o.limit<<','<<g.n<<'\n';
         if(o.mode=="solve" && t.x.size()==size_t(g.n))
             for(size_t b=0;b<g.ids.size();++b) {
                 int i=g.off[b];

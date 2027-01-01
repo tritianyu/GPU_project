@@ -132,10 +132,12 @@ class CpuEngine final : public Engine {
         layout_.reset();
         layout_ = std::make_unique<Layout>(g_, *pattern_, current_->mask, screen,
                                             o_.separatePQ);
+        ++s.layouts;
         s.symbolic += ms(begin);
     }
 
     Fits fit(Layout& a, const CSR& j, Step& s) {
+        s.oversize += a.oversize;
         const auto begin = Clock::now();
         Fits local(static_cast<int>(a.tiles.size()));
         fit_cpu(a, *pattern_, j, local, o_.threads);
@@ -170,12 +172,12 @@ public:
         if (first) {
             const auto begin = Clock::now();
             pattern_ = std::make_unique<Pattern>(g_, j, o_);
-            auto c = std::make_unique<Choice>(*pattern_, o_.method == "two");
+            auto c = initial_choice(*pattern_, o_, pending_);
             s.symbolic += ms(begin);
             install(std::move(c), o_.screens(), s);
         } else if (pending_) {
             install(std::move(pending_), false, s);
-            mixed_ = true;
+            mixed_ = o_.selects();
         }
         fits_ = fit(*layout_, j, s);
 
@@ -184,8 +186,9 @@ public:
                 // The exact marginal gains are for calibration only. Do not
                 // expose the full inverse to the first one-hop linear solve.
                 const auto begin = Clock::now();
-                Choice full(*pattern_, true);
+                Choice full(*pattern_, Support::Two);
                 Layout all(g_, *pattern_, full.mask, false, o_.separatePQ);
+                ++s.layouts;
                 s.symbolic += ms(begin);
                 fits_.trial = fit(all, j, s).gain;
             }

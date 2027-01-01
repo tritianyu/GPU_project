@@ -157,7 +157,10 @@ __global__ void fit_kernel(LocalData a, const int* ids, int count, int mode) {
 
     const int bus = ids[item];
     const Tile t = a.tiles[bus];
-    if (tid == 0) a.loss[bus] = a.gain[bus] = a.trial[bus] = 0.0;
+    if (tid == 0) {
+        a.loss[bus] = a.gain[bus] = 0.0;
+        if (a.trial) a.trial[bus] = 0.0;
+    }
     if (t.p < t.q || t.p > P || t.q < 1 || t.q > Q ||
         t.q1 < 1 || t.q1 > t.q || t.d < 1 || t.d > 2 ||
         t.target0 < 0 || t.target0 >= t.p ||

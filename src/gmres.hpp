@@ -45,6 +45,7 @@ Correction gmres(Ops& a,const Options& o,Step& s) {
             ++s.checks;
             beta=a.update(y,s);
             s.linear=beta/bnorm;
+            s.cycleResiduals.push_back(s.linear);
             require(std::isfinite(s.linear),"nonfinite true residual");
             if(s.linear<=s.eta) return a.result();
             require(!stop,"Arnoldi breakdown before true residual passed");

@@ -10,7 +10,7 @@ struct LocalData {
  const double *J;
  const int *extra; // indices of additional variables
  const int *cptr, *crow, *cpos; // CSC pointer,row,offset into J
- double *Z,*loss,*gain,*trial; // loss=ell1, gain=ell1-ell2 (0 for q=q1), trial=g
+ double *Z,*loss,*gain,*trial; // loss=ell1, gain=ell1-ell2, trial=g (null without selection)
  int *bad; // per bus flag. Zeroed before launch, set 1 if rank/nonfinite
  double *residual; // allocated only for split screen
 };
