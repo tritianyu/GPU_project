@@ -45,7 +45,7 @@
 \maketitle
 
 \begin{abstract}
-We study how the size of a GPU thread block should influence the sparsity pattern of a preconditioner for Newton--GMRES power flow. Our sparse approximate inverse fits one or two columns per bus. Static Cap64 includes a second layer of neighbors whenever the expanded least-squares problem fits a CUDA kernel with at most 64 rows and 32 coefficient columns. We prove that this rule minimizes the squared inverse defect among the permitted local supports and preserves the set of one-hop tasks that exceed the kernel limits. The host can determine the pattern from the network alone and reuse the storage layout while the GPU updates the coefficients at each Newton step. In a preliminary experiment on the 2,869-bus PEGASE network, a dynamic implementation of the size restriction took 271\,ms per solve, compared with 469\,ms for one hop and 662\,ms for unrestricted two hops. On a 13,659-bus network, both static schedules reached the iteration limit with GMRES(50) on the CPU and converged with GMRES(500) at the same limit. The results identify two separate constraints on the design, the size of each local fit and the number of Krylov vectors retained between restarts.
+Applying a sparse approximate inverse on a GPU takes a sparse matrix--vector product. Constructing it can cost more than the iterations it saves. We study this trade-off in Newton--GMRES power flow. Our method, static Cap64, uses network connectivity and bus types to predict which two-hop least-squares problems fit a CUDA kernel with 64 rows and 32 coefficient columns. It minimizes the squared inverse defect over the admissible one- and two-hop supports without introducing new oversized tasks. Across six networks with 118 to 13,659 buses, static and dynamic selection produced identical GPU voltages at matched activation steps. With immediate use, static selection reduced median setup time by 14.11--24.10\% and total time by 4.75--8.14\%. Delayed static Cap64 had the lowest median among the four schedules on five networks, although the two delayed variants were effectively tied on the largest. On that network, GPU execution accelerated delayed static Cap64 by a factor of 17.76 relative to its sequential implementation. A direct solver reached a different voltage solution from the same flat start. Comparing final states proved essential to interpreting the timings.
 \end{abstract}
 
 \section{Introduction}
@@ -59,7 +59,7 @@ and uses $\Delta x_k$ to update the voltages. Each power balance equation involv
 
 The generalized minimal residual method (GMRES) builds a sequence of approximate solutions using matrix--vector products~\cite{saad}. Each iteration also requires orthogonalizing a new vector against the current basis. As the basis grows, these operations read more data and require repeated reductions across the GPU. A right preconditioner $Z_k$ can reduce the number of iterations by bringing $J_kZ_k$ closer to the identity. GMRES then solves $J_k Z_k y=-F(x_k)$ and recovers the correction as $\Delta x_k=Z_k y$.
 
-Idema et al.~\cite{idema} showed that incomplete factorizations can be effective in Newton--Krylov power flow. On a GPU, however, applying the factors entails two triangular solves in which some rows must wait for others. A sparse approximate inverse (SPAI) offers a different way to organize the work. Grote and Huckle~\cite{grote} construct an explicit approximation to the inverse by solving independent least-squares problems. Once the coefficients are available, all rows of $Z_kv$ can be evaluated concurrently.
+Idema et al.~\cite{idema} showed that incomplete factorizations can be effective in Newton--Krylov power flow. On a GPU, however, applying the factors entails two triangular solves in which some rows must wait for others. A sparse approximate inverse (SPAI) removes these dependencies from the application step. Grote and Huckle~\cite{grote} construct an explicit approximation to the inverse by solving independent least-squares problems. Once the coefficients are available, all rows of $Z_kv$ can be evaluated concurrently.
 
 Previous work on GPU power flow has also found parallelism outside the linear solver. Zeng et al.~\cite{zeng} modified Newton's method so that successive steps could reuse a fixed Jacobian. Zhou et al.~\cite{zhou} processed multiple operating scenarios in parallel. For a single operating point with a freshly assembled Jacobian at each Newton step, the cost of repeatedly constructing the preconditioner remains a central concern.
 
@@ -67,9 +67,11 @@ Much of that cost depends on which entries the approximate inverse retains. Huck
 
 The same two-hop rule can produce a small fit along a transmission line and a much larger fit near a substation with many connections. Once a fit outgrows the device kernel, the host may need to recover the data, solve the problem and return the coefficients. Even a few such tasks can delay the first matrix--vector product. Can we predict which neighborhoods fit the GPU before performing any numerical fits?
 
-For a fixed network and fixed bus types, the structural dimensions of each fit are known in advance. We use them to choose a radius at each bus. The resulting method, static Cap64, builds the layout once and uses the enlarged neighborhoods from the first Newton step. We compare it with a dynamic rule that first fits all one-hop problems, with methods that impose explicit work and storage budgets, and with direct and incomplete-factorization solvers. The quantity of interest is the elapsed time for a complete power-flow calculation, including Jacobian assembly and the CPU line search.
+For a fixed network and fixed bus types, the reduced graph determines the dimensions of each fit. We call the resulting rule \emph{static Cap64}. It selects the larger neighborhood wherever the local problem fits the regular CUDA kernel and retains one hop elsewhere. Knowing the pattern in advance lets us decide separately when to use it. A static pattern can be ready before the first factorization even if GMRES uses it only on the second system. This distinction lets us measure the cost of numerical selection while holding the Newton trajectory fixed, then examine what changes when the first correction changes.
 
 \section{Design Methodology}\label{sec:design}
+Each Newton step has three computational stages. The host assembles the current Jacobian, independent bus tasks fit the inverse on the GPU, and GMRES uses that inverse to compute a correction. The host then tests the voltage update. Sections~\ref{sec:part}--\ref{sec:cap} derive the bus tasks and their size limits. The numerical scores in Section~\ref{sec:gain} provide alternatives when storage is constrained. Static Cap64 skips scoring and passes the chosen supports directly to the execution schedules in Section~\ref{sec:policies}.
+
 \subsection{Power flow and the sequential algorithm}
 Let $u_i=V_i\exp(\mathrm{i}\theta_i)$ denote the complex voltage at bus $i$ and $Y$ the bus admittance matrix. The active and reactive injections satisfy $P+\mathrm{i}Q=u\odot\overline{Yu}$, where $\odot$ denotes entrywise multiplication. Assume constant specified injections and fixed bus types. The nonreference buses form $\BB=\mathrm{PV}\cup\mathrm{PQ}$. PV buses have prescribed active power and voltage magnitude. PQ buses have prescribed active and reactive power. The reduced polar equations are~\cite{matpower}
 \begin{equation}
@@ -108,7 +110,7 @@ For a fixed right preconditioner $Z_k\approx J_k^{-1}$, GMRES~\cite{saad} acts o
 \end{equation}
 The three terms account for applying $Z$, multiplying by $J$ and orthogonalizing. The last term covers projected solves, correction updates, residual checks and control. Preconditioner setup contributes separately to the complete solve. Each extra entry in $Z$ costs work at setup and traffic on every application. Overlapping tasks count only once in elapsed time.
 
-The sequential C++ implementation checks the mismatch before assembling each system. On the first nonconverged step it enumerates neighborhoods, chooses the radius at each bus and assigns every coefficient a slot in the inverse. Each step gathers the current Jacobian entries, solves the local least-squares problems in bus order and writes the new coefficients into those slots. Restarted GMRES computes a correction. The host accepts a voltage update by line search and checks the mismatch again. Both the sequential and CUDA implementations use this ordering of solver stages and the same stopping tests.
+The sequential C++ implementation checks the mismatch before assembling each system. With immediate static Cap64, it enumerates neighborhoods on the first nonconverged step, chooses the radius at each bus and assigns every coefficient a slot in the inverse. Each step gathers the current Jacobian entries, solves the local least-squares problems in bus order and writes the new coefficients into those slots. Restarted GMRES computes a correction. The host accepts a voltage update by line search and checks the mismatch again. Both the sequential and CUDA implementations use this ordering of solver stages and the same stopping tests.
 
 Which parts of this loop admit parallel execution? In an incomplete LU (ILU) preconditioner, forward substitution computes
 \[
@@ -216,7 +218,7 @@ $\mathcal D=\{(p,q):1\le q\le32,\ q\le p\le64\}$. This limit follows from the ke
  \qquad h_j^{64}=1+\mathbf1_{\{j\in\CC_{64}\}} .
  \label{eq:cap}
 \end{equation}
-We use the one-hop label when the supports coincide. The code reads the structural indices of the first assembled Jacobian, ignoring its values when choosing the radii. The host can therefore make every decision before the first numerical factorization. It constructs one layout for the solve, including the lists of Jacobian entries to gather, the coefficient slots and the assignment of tasks to size classes. The numerical inverse changes at every Newton step.
+We use the one-hop label when the supports coincide. The code reads the structural indices of the first assembled Jacobian, ignoring its values when choosing the radii. The host can therefore make every decision before the first numerical factorization. With immediate activation it constructs one layout for the solve, including the lists of Jacobian entries to gather, the coefficient slots and the assignment of tasks to size classes. The numerical inverse changes at every Newton step.
 
 \begin{prop}[Size exceptions and optimal fit within the kernel limits]\label{prop:cap}
 Let $\mathcal F(h)=\{j:(p_{jh_j},q_{jh_j})\notin\mathcal D\}$, and let $\mathbf1$ denote the vector of one-hop radii. Then
@@ -562,7 +564,7 @@ A worker can gather entries of $J$ that another worker also reads. These unstruc
 \paragraph{The delayed dynamic schedule.}
 A CUDA event after the one-hop batches releases both branches. The host checks the fit status and handles any exceptional tasks before recording this event. A stream wait orders the subsequent device work. A stable device radix sort on scores, starting in bus order, and a prefix scan of cost pairs implement~\eqref{eq:scan}~\cite{cub}. The scan combines pairs by componentwise addition. An upsweep and downsweep on a balanced tree need linear work and logarithmic depth in the number of candidates~\cite{patterns}. A flag per bus records membership in the selected prefix. The selection stream copies the mask and budget totals to pinned host memory. The host joins both streams at the end of the linear solve, including the case where no second step is needed. This schedule permits overlap. Resource contention can limit it~\cite{cuda}. When another step is necessary, the host releases the initial layout, builds the selected layout and uploads it.
 
-\paragraph{Reuse.} After the final layout is installed, later steps reuse its sparsity pattern, task lists and index maps. The host transfers new Jacobian values and $b_k$, and the GPU recomputes all numerical factors. A branch outage, change of reference bus or PV--PQ switch invalidates the affected structural maps. The host then rebuilds the layout and, for a dynamic rule, repeats selection. The experiments hold the structure fixed during a solve and check a single PV--PQ switch separately. All reuse bounds apply within a fixed-structure interval.
+\paragraph{Reuse.} After the final layout is installed, later steps reuse its sparsity pattern, task lists and index maps. The host transfers new Jacobian values and $b_k$. The GPU refits the regular tasks, and the host handles any exceptions. A branch outage, change of reference bus or PV--PQ switch invalidates the affected structural maps. The host then rebuilds the layout and, for a dynamic rule, repeats selection. The timed solves hold the structure fixed. Separate checks change one PV bus to PQ and rebuild the maps. All reuse bounds apply within a fixed-structure interval.
 
 For the delayed dynamic schedule, let $T_{\rm solve}$ cover the first GMRES solve through receipt of $\Delta x_0$ and $T_{\rm select}$ the selection pass through receipt of the mask. After the initial fit and screening, an ideal schedule with independent resources reaches the join in $\max(T_{\rm solve},T_{\rm select})$ instead of $T_{\rm solve}+T_{\rm select}$. The most it can hide is the shorter branch. Contention for device bandwidth can reduce this saving.
 
@@ -572,7 +574,7 @@ The scalar decomposition exposes $n$ independent fits, but it duplicates data at
 \paragraph{Symbolic construction.}
 The host builds adjacency lists for $\mathcal G_{\BB}$ and index sets $U_j,C_j$. It expands each root separately and removes duplicate bus indices~\cite{patterns}. A global visited flag would incorrectly exclude a neighbor shared by two roots. A column index into the sparse Jacobian identifies all incident equation rows in~\eqref{eq:sets}, including rows up to three hops away. The counts determine eligibility and both costs before any numerical fit.
 
-The host packs the gather maps, scatter slots and task lists into contiguous arrays for transfer. Only admitted expansions need detailed two-hop gather maps. Only rules that evaluate $g_j$ need the extra column lists and the sparse column index on the device. Host construction of the maps is serial and enters the measured setup cost. For static Cap64 each bus decision requires a constant number of comparisons once the sizes are known. This is $O(|\BB|)$ work after neighborhood enumeration. Enumerating all paths of length two can itself visit $\sum_i\deg(i)^2$ ordered pairs of incident edges, since bus $i$ has $\deg(i)$ choices on each side. Removing duplicates and collecting the touched rows contribute additional setup work. A static mask removes the device sort and prefix scan of numerical scores. The host still counts and scans CSR row lengths to assign output slots.
+The host packs the gather maps, scatter slots and task lists into contiguous arrays for transfer. The host builds detailed two-hop gather maps for admitted expansions. Rules that evaluate $g_j$ also need the extra column lists and the sparse column index on the device. Host construction of the maps is serial and enters the measured setup cost. For static Cap64 each bus decision requires a constant number of comparisons once the sizes are known. This is $O(|\BB|)$ work after neighborhood enumeration. Enumerating all paths of length two can itself visit $\sum_i\deg(i)^2$ ordered pairs of incident edges, since bus $i$ has $\deg(i)$ choices on each side. Removing duplicates and collecting the touched rows contribute additional setup work. A static mask removes the device sort and prefix scan of numerical scores. The host still counts and scans CSR row lengths to assign output slots.
 
 \paragraph{Granularity and load balance.}
 Grouping by every exact column count can fragment a small network into many short launches. Following the practice of matching thread groups to local systems~\cite{he,chu}, we assign a tile with $p\le64$ and $q\le32$ to the smallest row capacity $P\in\{32,64\}$ and column capacity $Q_b\in\{8,16,24,32\}$ that fit it. Both bus types share a class. A single program, multiple data (SPMD) kernel handles each nonempty class, giving at most eight regular QR launches per fit with the default buckets. Immediate dynamic construction fits twice on the first step, allowing up to sixteen such launches. The capacities determine storage. Each worker uses the actual $p,q,d$ for arithmetic, including exactly $q$ reflectors. This trades some padding and variation within a class for fewer launches.
@@ -733,8 +735,9 @@ Linearity of the fixed $Z$ permits one extra application per check in place of s
 \textbf{When} & \textbf{Transfer} & \textbf{Reason}\\
 \midrule
 Setup or pattern change & Host to GPU, maps, task lists and sparse indices & Gather local matrices and scatter the coefficients.\\
-Each Newton solve & Host to GPU, $J_k,b_k$. GPU to host, flags, local losses, gains and $\beta$ & Check fits and accumulate the diagnostic bounds.\\
+Each Newton system & Host to GPU, $J_k,b_k$. GPU to host, flags, local losses, gains and $\beta$ & Check fits, form diagnostic bounds and initialize GMRES.\\
 Dynamic selection & GPU to host, expansion mask and costs & Prepare the next layout if needed.\\
+Exceptional fits & Coefficients in both directions. The host also returns corrected scores. & Complete the inverse before selection or application.\\
 Each Arnoldi step & GPU to host, $i+1$ Hessenberg entries, original norm and any diagnostic & Update the small QR and decide when to check convergence.\\
 Each trial update & Host to GPU, $y_i$. GPU to host, $\|r^+\|_2$ and $b_k\tr r^+$ & Check convergence and retain the line-search derivative data.\\
 Linear convergence & GPU to host, $\Delta x_k$ & Update voltages and evaluate the nonlinear mismatch.\\
@@ -789,7 +792,7 @@ The GPU evaluates $b_k\tr r^+$ and the residual norm in separate reductions and 
 Appendix~\ref{sec:quality} gives the local convergence conditions and explains why a smaller inverse defect alone cannot ensure convergence.
 
 \section{Performance Evaluation}\label{sec:eval}
-A faster local factorization may barely affect total time if orthogonalization dominates. Conversely, an expensive inverse may pay for itself by eliminating a restart. The protocol isolates the speedup from parallel execution, compares time to solution across solvers and tests which design choices account for any differences.
+We ran the final C++/CUDA implementation (revision \texttt{6c1edcd}) on the Nash cluster using an Intel Xeon Silver 4210 and one Quadro RTX 6000 (72 SMs, compute capability 7.5). The build used CUDA 12.6 and targeted \texttt{sm\_75}. Slurm allocated four CPU cores and a GPU shard. The sequential runs used one thread, and we set the BLAS and OpenMP thread counts to one. The allocation did not guarantee exclusive GPU access.
 
 \subsection{Sequential references and GPU comparisons}
 We distinguish parallel speedup from the choice of solver~\cite{evaluation}. The matched sequential reference is a single-threaded C++ implementation of the same algorithm. It uses Householder QR with the same grouping and column order as the GPU, visits bus tasks in a loop and applies CSR matrices by row. The three matched cases are one hop, immediate static Cap64 and delayed static Cap64. Library thread counts are set to one. Compiler optimization and vectorization remain enabled.
@@ -815,33 +818,31 @@ Budgeted support & GPU Cost, Loss and Gain with the same limits & Defect, work a
 \end{tabularx}
 \end{table}
 
-Let $T_{\rm seq}$ and $T_{\rm GPU}$ denote median wall times for the matched implementations. For each case, let $T_{\rm ref}$ be the lower available median time among successful single-threaded KLU and reordered ILU(0) runs. The ratios
-\begin{equation}
- S_{\rm alg}=\frac{T_{\rm seq}}{T_{\rm GPU}},\qquad
- R_{\rm solver}=\frac{T_{\rm ref}}{T_{\rm GPU}}
- \label{eq:speedup}
-\end{equation}
-answer different questions. Only $S_{\rm alg}$ measures the speedup of the same algorithm. A value $S_{\rm alg}>1$ can coexist with $R_{\rm solver}<1$ if a sequential direct solver needs much less work. We report ratios only for complete sets of successful repetitions at the prescribed accuracy. A failed warm-up invalidates its timed sample. We flag a difference above $10^{-8}$ in any free angle (in radians modulo $2\pi$) or magnitude (in per unit) relative to a converged reference for review before reporting $S_{\rm alg}$ or $R_{\rm solver}$. We prefer KLU as the voltage reference. This check is separate from the mismatch tolerance.
+For matching CPU and GPU algorithms we define $S_{\rm alg}=T_{\rm seq}/T_{\rm GPU}$ using median times for complete solves. We compare KLU and ILU(0) by elapsed time. The distinction matters because a GPU can accelerate the sequential SPAI algorithm even when a direct solver takes less time overall.
 
-To isolate selection at a common activation step we also compute $T_{\rm dyn}/T_{\rm static}$ from uninstrumented medians. Both masks are subsets of $\CC_{64}$, so a selected count of $|\CC_{64}|$ proves equality after activation. We require matching supports, GMRES cycle lengths and backtrack counts at every step across all repetitions. We compare all final states in this pair with the first static result using the same voltage thresholds, retaining any warning against the common reference separately. A ratio above one favors static construction. A changed trajectory calls for separate time-to-solution measurements.
+The primary comparison holds the first use of the mixed pattern fixed. For either setup or total time, we report the percentage saved by static selection,
+\begin{equation}
+ D(T)=100\left(1-\frac{\operatorname{median}T_{\rm static}}
+                            {\operatorname{median}T_{\rm dynamic}}\right).
+ \label{eq:savings}
+\end{equation}
+The static mask contains all of $\CC_{64}$. Because the dynamic mask is a subset, the two masks agree whenever the dynamic selector admits $|\CC_{64}|$ buses. We compare the stepwise support sizes, GMRES cycle lengths, true residuals, backtracking counts and final voltages. The immediate and delayed pairs answer different questions because only the immediate pair differs in the number of fits.
 
 \subsection{Cases, controls and numerical checks}
-The test set spans MATPOWER \texttt{case118}, \texttt{case300} and the PEGASE networks with 1,354, 2,869, 9,241 and 13,659 buses from MATPOWER 8.1~\cite{cases,josz,pegase}. For each case we record $n$, the structural nonzeros of $J$, bus degrees and the distribution of $(p,q)$. For the main comparisons we keep the in-service network, reference voltage, generator voltage set points and bus types fixed. The flat start sets free angles to the reference angle and PQ magnitudes to one per unit. The solver also accepts the supplied voltages for optional sensitivity tests. A start that already meets tolerance supplies no timing for the linear solver. In a separate structural check we switch one nonreference PV bus to PQ at a prescribed reactive limit and compare the rebuilt system and both the one-hop and Cap64 layouts against a fresh construction at the same state. This check covers map invalidation only.
+We used MATPOWER 8.1 cases 118 and 300 and the four PEGASE cases with 1,354, 2,869, 9,241 and 13,659 buses~\cite{cases,josz,pegase}. All timings start from the reference angle at each free bus and unit magnitude at each PQ bus. Generator voltage set points, bus types and the in-service network stay fixed. We use FP64 throughout, $\varepsilon_{\rm PF}=10^{-8}$ per unit, $c=10^{-4}$, a maximum of 20 Newton steps and up to 12 halvings per step. The rank threshold for local QR is $10^{-12}$. We require a true relative linear residual at most $10^{-2}$, including for KLU. GMRES restarts after 50 iterations and has a limit of 1,000 per system. For a second set of solves on the largest network, we increased the restart length to 500 and kept all other solver parameters fixed.
 
-All methods use FP64, the same mismatch routine and the same line search. The final protocol sets $\varepsilon_{\rm PF}=10^{-8}$ per unit, $c=10^{-4}$, a limit of 20 Newton steps and at most 12 halvings per step. GMRES restarts after 50 steps, with $\eta_k=10^{-2}$ and a limit of 1,000 iterations per linear system. Every solve must pass the true residual test, including KLU. We use $\epsilon_{\rm rank}=10^{-12}$ for local QR. The 13,659-bus case also has a separate GMRES(500) comparison with the same iteration limit, tolerances and initial state. We retain all failures at restart 50. An optional sensitivity run uses restart 100. Earlier diagnostic runs with different limits or forcing terms remain separate.
+Cost, Loss and Gain use $(p_{\max},q_{\max})=(64,32)$, $B_W=W_0$ and $B_N=\lfloor N_0/4\rfloor$. They use one hop on the first system. Dynamic Cap64 retains the size limits and relaxes both budgets. Static Cap64 uses~\eqref{eq:cap}. The unrestricted two-hop reference expands every nonempty second layer immediately, including fits that require host processing. The default QR size classes and the row mapping with $\nu=4$ are common to the GPU SPAI runs.
 
-The three budgeted controls use $(p_{\max},q_{\max})=(64,32)$, $B_W=W_0$ and $B_N=\lfloor N_0/4\rfloor$. They use the same first one-hop solve. Dynamic Cap64 uses the same dimensions, with work and storage allowances large enough to admit all eligible expansions. We check the realized selection counts. Static Cap64 applies~\eqref{eq:cap} directly. The unrestricted two-hop reference expands every nonempty second layer from the first Newton step, including fits that require host processing.
-
-We reconstruct the second and third neighborhoods from the one-hop coefficient slots and check the predicted masks against the stored supports. On the 118- and 300-bus cases we compare initial fits and converged states, matching immediate with immediate and delayed with delayed when the masks agree. The 1,354-bus case exercises mandatory size exceptions. For each step we record how many layouts were built and how many tiles exceeded the regular kernel limits. The latter count is per fit, so an immediate dynamic run counts both batches on the first step. We distinguish this structural count from all GPU fallbacks, which include numerical repairs.
-
-Each end-to-end run follows its own Newton trajectory. We record true linear residuals, final mismatch, voltage differences from a converged reference, Newton steps, GMRES iterations, restarts and backtracks. The budgeted comparisons at $k\ge1$ include the realized gain $G_k$ and the upper bound $\widehat U_k$ from Appendix~\ref{sec:cert}. Their ratio, when defined, measures the quality of the fit. Different roots require separate reporting. We retain breakdowns and iteration limits as failures with the last residual and elapsed time. They never enter a speedup as though they were successful runs.
+We check the nonlinear mismatch and compare voltages independently. A difference above $10^{-8}$ in any free angle (radians modulo $2\pi$) or magnitude (per unit) relative to KLU triggers a review. For a matched pair we also compare the two states directly when available. We retain failures in the convergence counts and exclude incomplete groups from timing ratios. A small mismatch alone cannot establish that two solvers reached the same state.
 
 \subsection{Timing boundaries and reproducibility}
 The primary clock starts with the network in host memory, before the first mismatch evaluation, and stops when the final state and status are available on the host and all streams have completed. It includes allocation, symbolic analysis, format conversion, data transfers, selection, numerical setup, all inner solves, fallback work and convergence checks. Each repetition rebuilds the structures. The CPU allocates a basis for each linear solve. The GPU allocates its basis once per power-flow solve and reuses it across Newton steps. Both allocations enter total time. Input parsing, process startup, initial device queries, diagnostic file output and final resource teardown lie outside this interval.
 
-We interleave variants in seeded random order. For each of six networks, the main experiment uses 15 configurations and five independent timed repetitions per configuration, for 450 timed trials. Each process runs three warm-ups before its measured solve. For the 13,659-bus GMRES(500) comparison we run all 15 configurations again, with one warm-up per process and three timed repetitions per configuration. These 45 runs form a separate timing group. KLU provides a fresh direct reference in this group and has no restart parameter. We summarize complete groups by medians and interquartile ranges. The execution record includes the machine, build and dataset identifiers.
+We randomized the order of the variants within each network (seed 2026). The main group comprises 15 configurations on six networks with five timed runs each, giving 450 attempts. Each process in this group performed three warm-ups and one timed solve. For the separate GMRES(500) group, we ran three processes per configuration with one warm-up and one timed solve per process, for 45 attempts including a fresh KLU reference. KLU itself has no restart length. We use medians of complete groups and report interquartile ranges (IQRs) to show timing variation. These small samples support descriptive comparisons.
 
-A separate profiling run covers the ten GPU variants on the 1,354- and 9,241-bus networks, with one warm-up and one instrumented repetition per variant. CUDA events bracket the regular QR kernels and individual preconditioner applications. The latter include applications for true residual checks. For the overlap interval a start event precedes the fork and the stop event waits for both streams. The setup field sums symbolic, fitting and selection durations. Both dynamic schedules release selection resources at the first join. The symbolic time includes this release. Explicit transfers of $J_k$ values and $b_k$ have a separate field. The recorded host wait for a Hessenberg column includes the completion of preceding GPU work. A memory sample after each solve can miss transient allocations. Overlapping phase times cannot be added to recover wall time.
+We sum symbolic construction, numerical fitting and selection over all Newton steps to obtain $T_{\rm setup}$. Fitting already includes host repairs and their copies. Symbolic time includes layout management and the release of selection resources. Transfers of current Jacobian values and right-hand sides are recorded separately. Delayed selection can overlap the first GMRES solve. Phase times therefore need not add to wall time, even before taking separate medians.
+
+On the 1,354- and 9,241-bus networks we also ran each GPU variant once with CUDA events after one warm-up. These runs measure the regular QR kernels and individual applications, including those for true residual checks. We exclude them from all wall-time comparisons. The host wait for a Hessenberg column includes earlier work queued on the device, so the wait does not measure transfer latency in isolation.
 
 \subsection{Interpreting the measurements}
 For a successful run of method $a$, let $T^{(a)}$ denote elapsed time and $C_a$ the sum of the GMRES intervals, including true residual checks. With $M_a>0$ Arnoldi steps, define $\bar c_a=C_a/M_a$. The remainder $H_a=T^{(a)}-C_a$ includes all costs outside GMRES and thus charges only the exposed portion of selection. For two such runs $a$ and $b$, subtracting their decompositions gives
@@ -860,56 +861,252 @@ For a batch of independent bus tasks, let $t_j$ be the cost of task $j$ on one i
  \max\{T_1/a,T_\infty\}\le T_a\le T_\infty+(T_1-T_\infty)/a .
  \label{eq:span}
 \end{equation}
-A high-degree bus can limit the parallelism $T_1/T_\infty$. Running size classes in sequence adds their spans, potentially offsetting the reduction in idle lanes. Here $T_1$ is modeled work, whereas $T_{\rm seq}$ in~\eqref{eq:speedup} is a measured time.
+A high-degree bus can limit the parallelism $T_1/T_\infty$. Running size classes in sequence adds their spans, potentially offsetting the reduction in idle lanes. Here $T_1$ is modeled work, whereas $T_{\rm seq}$ is a measured wall time.
 
-An optional strong-scaling test replays a fixed list of fits with OpenMP on $a=1,2,4,\ldots$ physical CPU cores. For measured times $t(a)$ we compare speedup $S_a=t(1)/t(a)$, efficiency $S_a/a$ and cost $a\,t(a)$ with ideal scaling $t(a)=t(1)/a$. Efficiency requires comparable workers. The GPU size sweep holds the hardware fixed.
-
-For an unchanged execution trace, let $f$ be the fraction of sequential time spent in work that stays on the host, $s$ the acceleration of the remaining work, and $h$ the additional, exposed overhead in seconds. Amdahl's model then predicts
-\[
- S_{\rm pred}=\bigl[f+(1-f)/s+h/T_{\rm seq}\bigr]^{-1}.
-\]
-This prediction applies to a fixed execution trace. New iteration counts or a different number of factorizations change the work and require a fresh accounting using~\eqref{eq:time}.
-
-A Roofline analysis~\cite{roofline} separates arithmetic throughput from memory bandwidth. With measured DRAM traffic $D$ bytes, floating-point work $F_{\rm op}$ and kernel time $t$, the operational intensity and throughput satisfy the model
-\begin{equation}
- I_{\rm op}=F_{\rm op}/D,\qquad
- F_{\rm op}/t\le\min\{\Pi_{\rm FP64},I_{\rm op}\,B_{\rm DRAM}\}.
- \label{eq:roofline}
-\end{equation}
-The ceilings use peak FP64 throughput and a sustained streaming bandwidth benchmark. Where available, device counters~\cite{profiler} capture the cache effects missing from the CSR estimate of $1/6$ flop per byte. Timing alone cannot identify DRAM traffic, occupancy or register spills. A timeline can distinguish stream waits from concurrent kernels competing for bandwidth.
+The size sweep uses fixed hardware. The span bound helps explain why a small number of oversized tasks can matter even when most blocks finish quickly. Likewise, the CSR estimate of $1/6$ flop per byte suggests a bandwidth constraint in the Roofline model~\cite{roofline}. We did not collect DRAM, cache or occupancy counters~\cite{profiler}. The measurements below identify where elapsed time accumulates, without assigning it to a particular hardware bottleneck.
 
 \section{Results and Data Analysis}\label{sec:results}
-\subsection{Preliminary measurements of the dynamic rule}
-The pilot used a Quadro RTX 6000, CUDA 12.6 and the FP64 implementation in revision \texttt{55df316}. It predates the static construction. Each run used a flat start, $\eta_k=10^{-2}$, a restart length of 50 and a limit of 500 iterations per linear system. Table~\ref{tab:pilot} compares the one-hop, delayed dynamic Cap64 and unrestricted two-hop runs on the 2,869-bus PEGASE case from the same allocation. Each entry is based on five successful trials after three warm-ups per process.
+\subsection{What the early runs established}
+We first checked the power-flow model and compared CPU and GPU fits. Across four model checks the maximum scaled error in directional derivatives was $3.94\times10^{-11}$. On 118 buses the initial CPU and GPU inverses agreed to $1.11\times10^{-16}$ entrywise for one hop and the pilot mixed pattern. These runs had no warm-up and served only to validate the implementation. Two observations from revision \texttt{55df316} determined the final comparisons.
+
+First, the ranking of Gain and Loss depended on the linear systems presented to them. On 300 buses, Gain took 224 Arnoldi steps and Loss took 239 when each advanced its own Newton trajectory. In an independent Python replay we froze $J_k$ and $b_k$ at each state and refitted both inverses. Excluding the common first system, Gain and Loss took 206 and 203 steps along the Gain trajectory, and 224 and 221 along the Loss trajectory. Loss needed three fewer steps on \emph{each} fixed sequence. Earlier corrections changed the systems encountered later, reversing the ordering over the complete solve. On 1,354 buses, increasing the restart length from 50 to 100 also reversed the order, from 864 versus 889 steps to 534 versus 509.
+
+Second, an iteration limit can obscure the difference between slow progress and stagnation. On 2,869 buses, six configurations exhausted the pilot limit of 500 iterations per system in all five repetitions. All 30 reruns passed when we raised the limit to 1,000 at the same restart length. For example, Loss required 603 iterations on its sixth system. We adopted the higher limit for every final run. None of the pilot or retry timings enter the tables below.
+
+\subsection{Coverage and numerical checks}
+The final implementation passed the structural checks on the 118- and 300-bus cases. Changing a PV bus to PQ increased the dimension from 181 to 182 and from 530 to 531, respectively, and the rebuilt layouts agreed with fresh constructions. Across the initial inverse comparisons on the three smallest networks the largest absolute coefficient difference was $4.29\times10^{-15}$. These tests exercise map reconstruction separately from the fixed-type solves.
+
+Of the 450 main attempts, 360 converged. All configurations passed on the first four networks. On 9,241 buses both one-hop implementations and GPU Cost and Gain reached the linear iteration limit in all five repetitions each. On 13,659 buses only the five KLU trials passed. All 45 attempts in the long-cycle group converged. We report GMRES(50) timings through 9,241 buses and the separate GMRES(500) group for 13,659 buses. Section~\ref{sec:restartcheck} examines the short-cycle failures. Of the 20 separate profiling runs, 17 succeeded. GPU one hop, Cost and Gain again reached the iteration limit on 9,241 buses.
+
+\subsection{What static selection saves}\label{sec:matched}
+All eligible buses entered the dynamic Cap64 mask on every network. Within each activation schedule, the static and dynamic GPU runs agreed on the support size, cycle lengths, backtracks and true residual at every Newton step. The exported voltage differences were zero across all 56 successful pairs. This is the case covered by Proposition~\ref{prop:equiv}. Table~\ref{tab:matched} therefore measures the cost of constructing the same preconditioner along the same trajectory.
 
 \begin{table}[!htbp]
-\caption{GPU pilot on the 2,869-bus case. Slots refer to the final inverse layout. The repair column gives cumulative host fallback time including copies. Times are medians in milliseconds. IQR denotes the interquartile range of total time.}
-\label{tab:pilot}
-\centering\small\renewcommand{\arraystretch}{1.12}
-\begin{tabular}{@{}lrrrrrr@{}}
+\caption{Matched GPU Cap64 runs. Times are medians in ms for one complete power-flow solve. The values in parentheses are total-time IQRs in ms. Savings use unrounded medians in~\eqref{eq:savings}. Each row represents five runs per method, or three on 13,659 buses.}
+\label{tab:matched}
+\centering\small\renewcommand{\arraystretch}{1.11}
+\setlength{\tabcolsep}{4.2pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rrrrrrr@{}}
 \toprule
-Support & Slots & GMRES steps & Repair & Setup & Total & IQR\\
+& \multicolumn{3}{c}{Setup} & \multicolumn{3}{c}{Total wall time}\\
+\cmidrule(lr){2-4}\cmidrule(l){5-7}
+Buses & Dynamic & Static & Saved & Dynamic (IQR) & Static (IQR) & Saved\\
 \midrule
-One hop & 36,591 & 2,074 & 7.35 & 34.50 & 469.43 & 0.87\\
-Dynamic Cap64 & 80,548 & 836 & 8.84 & 87.28 & 271.27 & 2.29\\
-Two hops & 105,331 & 937 & 386.40 & 454.89 & 661.53 & 2.48\\
+\multicolumn{7}{@{}l}{\emph{Immediate activation. The first linear system uses the mixed pattern.}}\\[2pt]
+118 & 8.57 & 6.69 & 21.88\% & 20.72 (2.55) & 19.03 (0.52) & 8.14\%\\
+300 & 12.57 & 9.54 & 24.10\% & 39.41 (0.18) & 36.27 (0.21) & 7.97\%\\
+1,354 & 39.38 & 31.37 & 20.34\% & 119.46 (2.26) & 111.30 (0.54) & 6.83\%\\
+2,869 & 86.15 & 71.89 & 16.56\% & 298.18 (0.83) & 284.02 (6.97) & 4.75\%\\
+9,241 & 462.34 & 386.49 & 16.40\% & 1006.69 (2.72) & 932.91 (11.87) & 7.33\%\\
+13,659 & 675.18 & 579.95 & 14.11\% & 1707.78 (2.05) & 1612.71 (1.41) & 5.57\%\\
+\midrule
+\multicolumn{7}{@{}l}{\emph{Delayed activation. The first linear system uses one hop.}}\\[2pt]
+118 & 7.50 & 6.15 & 17.99\% & 20.14 (0.02) & 18.75 (0.07) & 6.89\%\\
+300 & 11.62 & 10.26 & 11.70\% & 39.38 (0.17) & 37.87 (0.20) & 3.84\%\\
+1,354 & 36.62 & 35.02 & 4.38\% & 112.24 (0.26) & 110.36 (1.47) & 1.67\%\\
+2,869 & 88.09 & 84.90 & 3.62\% & 274.05 (0.81) & 268.09 (3.00) & 2.17\%\\
+9,241 & 434.98 & 422.11 & 2.96\% & 928.74 (8.73) & 915.31 (1.58) & 1.45\%\\
+13,659 & 601.55 & 602.23 & $-0.11\%$ & 1453.95 (6.38) & 1453.60 (8.96) & 0.02\%\\
 \bottomrule
-\end{tabular}
+\end{tabular*}
 \end{table}
 
-The dynamic rule expanded 2,368 of the 2,868 nonreference buses. Its 17 host repairs per step matched one hop. Unrestricted expansion required 500 repairs per step. Repair time is part of setup, so its reduction helps explain the difference in setup cost. The dynamic run took 42.2\% less time than one hop despite storing more than twice as many coefficients. Its first system still used one hop, whereas the unrestricted run began with two hops. The comparison therefore includes differences in the Newton trajectory. Single-threaded KLU took 18.25\,ms on the same case.
+\paragraph{Immediate activation.}
+Static selection reduced median setup time by 14.11--24.10\% and elapsed time by 4.75--8.14\%. It removed a layout and the entire first batch of one-hop fits. On 13,659 buses this meant 13,658 fewer local problems, including 321 fewer host repairs. Symbolic time fell from 322.89 to 259.33\,ms and fitting from 352.78 to 320.39\,ms. The selection phase itself took only 0.20\,ms. Most of the saving came from eliminating the work needed to \emph{obtain} the scores. GMRES time barely moved, from 998.41 to 999.28\,ms.
 
-The pilot also exposed a limit of numerical ranking. On the 1,354-bus case, budgeted Gain and Loss required 864 and 889 GMRES steps, respectively. Increasing the restart length to 100 reversed the ordering, with 534 and 509 steps. These observations motivate testing the cost of deciding the layout separately from its effect on convergence. Table~\ref{tab:pilot} does not measure a speedup from static construction.
+\paragraph{Delayed activation.}
+Both methods now use the initial one-hop fits to solve the first system. Both construct a second layout and perform the same number of fits. The dynamic selector can also run alongside the first GMRES solve. Removing it reduced median total time by 6.89\% on 118 buses but only 1.45\% on 9,241 buses. On 13,659 buses static setup took 0.68\,ms longer. Its total-time advantage of 0.35\,ms was small relative to the IQRs of 8.96 and 6.38\,ms. The static variant was faster in two of three pairs of runs with the same repetition index. We regard these two delayed schedules as tied on this case.
 
-\subsection{Restart sensitivity on the 13,659-bus network}\label{sec:restartcheck}
-A sequential FP64 check on Apple silicon (Apple Clang 21, Release build, single-threaded OpenBLAS) isolates the convergence issue before GPU timing. Static Cap64 expanded 10,525 of the 13,658 nonreference buses. The 321 one-hop fits that exceeded the kernel limits remained oversized. For both activation schedules the final layout held 349,378 coefficient slots.
+\subsection{When should the mixed pattern enter GMRES?}\label{sec:activation}
+The original implementation selected the pattern dynamically and delayed its use. Figure~\ref{fig:activation} shows the effect of replacing it with immediate static Cap64. Setup became cheaper on all six networks. Total time fell only on the three smallest. On the other three it rose by 3.64\%, 0.45\% and 10.92\%, respectively, in order of increasing network size.
 
-Table~\ref{tab:restartcheck} reports one diagnostic solve per configuration, with the flat start, $\eta_k=10^{-2}$, $\varepsilon_{\rm PF}=10^{-8}$ and $L=1{,}000$ throughout. A failed trial shows the first system that exhausted its budget and the true relative residual there. For a converged trial we give the total number of Arnoldi steps over the power-flow solve. The table contains no GPU timings.
+\begin{figure}[!htbp]
+\centering
+\begin{tikzpicture}[x=0.235cm,y=0.66cm,font=\small]
+\definecolor{capblue}{RGB}{25,80,128}
+\definecolor{caprust}{RGB}{167,67,24}
+\foreach \x in {-20,-15,-10,-5,0,5,10}{
+ \draw[black!14] (\x,0.5) -- (\x,6.52);
+ \node[below,font=\footnotesize] at (\x,.48) {$\x$};
+}
+\draw[black!55] (0,.5)--(0,6.52);
+\foreach \y/\bus/\setup/\net in {
+ 6/118/-10.72/-5.47,5/300/-17.88/-7.90,4/{1,354}/-14.34/-0.83,
+ 3/{2,869}/-18.39/3.64,2/{9,241}/-11.15/0.45,1/{13,659}/-3.59/10.92}{
+ \node[anchor=east] at (-20.7,\y) {\bus};
+ \draw[capblue,line width=3pt] (0,\y+.13)--(\setup,\y+.13);
+ \draw[caprust,line width=3pt] (0,\y-.13)--(\net,\y-.13);
+ \fill[caprust] (\net,\y-.13) circle (1.7pt);
+ \node[anchor=west,text=caprust,font=\footnotesize] at (13,\y) {\pgfmathprintnumber[fixed,precision=2,showpos,fixed zerofill]{\net}\%};
+}
+\node[anchor=east,font=\footnotesize\bfseries] at (-20.7,7.05) {Buses};
+\draw[capblue,line width=3pt] (-18,7.05)--(-15,7.05);
+\node[anchor=west] at (-14.6,7.05) {Setup};
+\draw[caprust,line width=3pt] (-6,7.05)--(-3,7.05);
+\fill[caprust] (-3,7.05) circle (1.7pt);
+\node[anchor=west] at (-2.6,7.05) {Total time};
+\node[anchor=west,font=\footnotesize\bfseries] at (13,7.05) {Total};
+\node[font=\footnotesize] at (-3,-.56) {Change from dynamic delayed to static immediate (\%)};
+\end{tikzpicture}
+\caption{Effect of changing both selection and activation. Each bar uses the corresponding dynamic delayed median as its denominator. Negative changes indicate shorter times. The numbers at right give the total-time change.}
+\label{fig:activation}
+\end{figure}
+
+Consider the 2,869-bus case. The first correction took seven Arnoldi steps with immediate activation and thirteen with delayed activation. The decisive difference appeared on system five, which required 244 versus 121 steps. Over the whole trajectory, immediate activation took 957 steps versus 836. The mixed support was identical from the second system onward, but the Jacobians and right-hand sides had already changed.
+
+On 13,659 buses switching from dynamic delayed to static immediate saved 21.60\,ms of median setup time. The first system took 40 instead of 75 iterations, but the complete solve needed eight Newton steps instead of seven. Median GMRES time rose by 177.38\,ms and median wall time by 158.76\,ms. These are differences of separate medians. To apply~\eqref{eq:breakeven} exactly, consider the first repetition of each method. Immediate static Cap64 spent 613.43\,ms outside GMRES and 999.28\,ms on 1,797 Arnoldi steps. At that run's average cost per step, the iteration count needed to beat the original 1,453.95\,ms solve satisfies
+\[
+  M_{\rm immediate} <
+  \frac{1453.95-613.43}{999.28/1797}\simeq 1511.5 .
+\]
+The immediate run exceeded this threshold by about 286 steps. The estimate is specific to these runs because the average cost per step depends on the Krylov cycle lengths.
+
+Static delayed had the lowest median among the four Cap64 schedules on five networks. On 300 buses static immediate took 36.27\,ms against 37.87\,ms for static delayed. The small gaps on several cases preclude a universal choice of activation step.
+
+\subsection{How much of the second neighborhood is worth keeping?}
+Table~\ref{tab:sizes} compares the realized layouts. For each of these three rules the number of GPU tasks sent to the host equalled the number of oversized fits. There were no additional numerical repairs in these runs. The equality between the one-hop and Cap64 counts tests the structural prediction of Proposition~\ref{prop:cap}.
+
 \begin{table}[!htbp]
-\caption{Sequential Cap64 restart check on \texttt{case13659pegase}. Systems are numbered from one. The final column gives the storage for one basis from~\eqref{eq:cyclecost}, with $n=23{,}225$.}
-\label{tab:restartcheck}
+\caption{Support sizes and host work. $n$ counts free variables. Expanded counts buses with a larger support under Cap64. The last two columns count host fallbacks per batch of fits. One hop and Cap64 have identical fallback counts.}
+\label{tab:sizes}
+\centering\small\renewcommand{\arraystretch}{1.1}
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rrrrrrrr@{}}
+\toprule
+&&&\multicolumn{3}{c}{Coefficient slots}&\multicolumn{2}{c}{Host fallbacks}\\
+\cmidrule(lr){4-6}\cmidrule(l){7-8}
+Buses & $n$ & Expanded & One hop & Cap64 & Two hops & One / Cap64 & Two hops\\
+\midrule
+118 & 181 & 116 & 1,051 & 2,770 & 2,791 & 0 & 1\\
+300 & 530 & 284 & 3,736 & 9,054 & 9,736 & 0 & 15\\
+1,354 & 2,447 & 1,139 & 15,803 & 35,680 & 46,085 & 4 & 214\\
+2,869 & 5,227 & 2,368 & 36,591 & 80,548 & 105,331 & 17 & 500\\
+9,241 & 17,036 & 7,431 & 129,412 & 263,798 & 363,568 & 205 & 1,809\\
+13,659 & 23,225 & 10,525 & 174,703 & 349,378 & 530,889 & 321 & 3,133\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+The difference between limiting local dimensions and imposing a global budget is easiest to see on a common linear system. The first one-hop solve on 2,869 buses gave the same correction for all five methods in Table~\ref{tab:gain}. Thus they encountered the same $J_1$ and $b_1$. The table distinguishes the reduction in squared defect on that system from the subsequent work along each method's own trajectory.
+
+\begin{table}[!htbp]
+\caption{Second Newton system on 2,869 buses. $G_1$ is the measured reduction relative to one hop. Defect denotes $\|I-J_1Z_1\|_F^2$. The last two columns cover the entire GPU solve. Cap64 uses static delayed activation.}
+\label{tab:gain}
+\centering\small\renewcommand{\arraystretch}{1.11}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrrr@{}}
+\toprule
+&\multicolumn{4}{c}{Common second system}&\multicolumn{2}{c}{Complete solve}\\
+\cmidrule(lr){2-5}\cmidrule(l){6-7}
+Method & Slots & $G_1$ & Defect & Iterations & Iterations & Time (ms)\\
+\midrule
+One hop & 36,591 & 0.00 & 778.95 & 113 & 2,074 & 469.84\\
+Cost & 45,721 & 166.70 & 612.25 & 98 & 2,415 & 574.38\\
+Loss & 45,729 & 176.11 & 602.83 & 99 & 2,246 & 542.50\\
+Gain & 45,733 & 159.57 & 619.38 & 97 & 1,963 & 482.94\\
+Cap64 & 80,548 & 360.39 & 418.55 & 57 & 836 & 268.09\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+Loss removed more squared defect than Gain, yet needed two more iterations on the same right-hand side. Their ratios $G_1/\widehat U_1$ were 0.342 and 0.378, respectively. Each lower bound on the fraction of optimal gain uses different information about the unmeasured candidates (Appendix~\ref{sec:cert}). The ratios cannot rank the actual gains or GMRES residuals. Cap64 could use 80,548 slots because it relaxed both global budgets. Its larger gain and smaller iteration count support allowing more work on fits that stay on the GPU. They do not establish superiority under an equal storage constraint.
+
+Table~\ref{tab:gpuall} extends the comparison to all six networks. We use delayed static Cap64 throughout the table to keep the first solve consistent with the budgeted methods.
+
+\begin{table}[!htbp]
+\caption{Complete GPU solves in ms, reported as medians. A limit entry means every repetition exhausted the iteration budget on a linear system. The 13,659-bus row uses restart 500.}
+\label{tab:gpuall}
+\centering\small\renewcommand{\arraystretch}{1.12}
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rrrrrrrr@{}}
+\toprule
+Buses & One hop & Two hops & Cost & Loss & Gain & Cap64 & ILU(0)\\
+\midrule
+118 & 18.71 & 19.53 & 21.14 & 21.04 & 21.25 & 18.75 & 25.21\\
+300 & 42.49 & 44.06 & 45.89 & 46.51 & 44.73 & 37.87 & 63.04\\
+1,354 & 160.24 & 269.03 & 166.70 & 189.39 & 182.56 & 110.36 & 89.56\\
+2,869 & 469.84 & 660.03 & 574.38 & 542.50 & 482.94 & 268.09 & 840.73\\
+9,241 & limit & 2941.23 & limit & 1154.98 & limit & 915.31 & 6149.55\\
+13,659 & 3558.14 & 4853.78 & 2259.15 & 1948.69 & 2557.94 & 1453.60 & 5296.30\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+On 9,241 buses unrestricted expansion needed only 1,909 iterations, compared with 2,181 for delayed static Cap64. The corresponding GMRES times were close, 465.30 and 471.15\,ms. The decisive cost was host fallback, including copies. It took 2,150.24\,ms for unrestricted expansion versus 155.15\,ms for Cap64. Even the latter still sent 205 tasks per step to the CPU. The rule prevents new size exceptions but cannot remove the expensive ones already present at one hop.
+
+At the other extreme, one hop and delayed static Cap64 differed by only 0.04\,ms on 118 buses despite a reduction from 99 to 68 iterations. The ordering of the budgeted rules also changed with network size. Gain finished ahead of Loss on 2,869 buses, failed where Loss converged on 9,241 buses and took 609.25\,ms longer on 13,659 buses. The local scores alone cannot predict time to solution.
+
+\subsection{What parallel execution contributes}
+Table~\ref{tab:cpu} compares each static schedule with its single-threaded implementation. KLU and ILU(0) provide independent timing references. On the first five networks, the largest deviations of any successful run from KLU were $3.41\times10^{-8}$ radians and $6.18\times10^{-8}$ per unit. Cap64 triggered the voltage review on 118, 300 and 9,241 buses. The separate checks on 118 and 300 buses gave maximum CPU/GPU differences below $5.31\times10^{-14}$ radians and $3.00\times10^{-14}$ per unit across both schedules.
+
+\begin{table}[!htbp]
+\caption{Median time to solution in ms. Each speedup $S_{\rm alg}$ uses the CPU and GPU medians of the same static Cap64 schedule. The dagger marks the KLU time for a different solution (Section~\ref{sec:roots}).}
+\label{tab:cpu}
 \centering\small\renewcommand{\arraystretch}{1.13}
-\begin{tabular}{@{}rllr@{}}
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rrrrrrrrr@{}}
+\toprule
+&\multicolumn{2}{c}{CPU references}&\multicolumn{3}{c}{Static immediate}&\multicolumn{3}{c}{Static delayed}\\
+\cmidrule(lr){2-3}\cmidrule(lr){4-6}\cmidrule(l){7-9}
+Buses & KLU & ILU(0) & CPU & GPU & $S_{\rm alg}$ & CPU & GPU & $S_{\rm alg}$\\
+\midrule
+118 & 0.66 & 0.67 & 12.07 & 19.03 & 0.63 & 10.96 & 18.75 & 0.58\\
+300 & 1.93 & 4.17 & 55.27 & 36.27 & 1.52 & 50.63 & 37.87 & 1.34\\
+1,354 & 7.81 & 35.92 & 338.82 & 111.30 & 3.04 & 318.44 & 110.36 & 2.89\\
+2,869 & 18.40 & 517.20 & 1115.78 & 284.02 & 3.93 & 991.22 & 268.09 & 3.70\\
+9,241 & 88.35 & 5052.18 & 7035.82 & 932.91 & 7.54 & 6469.55 & 915.31 & 7.07\\
+13,659 & $113.74^\dagger$ & 19021.83 & 31246.65 & 1612.71 & 19.38 & 25822.31 & 1453.60 & 17.76\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+On 9,241 buses we recomputed the power mismatch from all 55 converged states. The maximum was $7.51\times10^{-9}$ per unit. For each static schedule we compared each of the five CPU outputs with all five GPU outputs. With delayed activation, the largest differences were $3.17\times10^{-9}$ radians at bus 8,097 and $1.22\times10^{-9}$ per unit at bus 3,010. With immediate activation they were $4.33\times10^{-9}$ radians and $8.25\times10^{-10}$ per unit. All comparisons passed the voltage check.
+
+Within each schedule, the CPU and GPU took the same number of Arnoldi steps on each of the first six systems. On the seventh system, they took 198 and 194 steps with delayed activation, and 525 and 556 with immediate activation. The reported speedups thus include a small difference in work even though the final voltages agree within tolerance.
+
+With delayed activation on 118 buses, numerical fitting fell from 8.56 to 4.52\,ms on the GPU, but the complete solve took longer. The GPU spent 11.28\,ms in GMRES alone, already more than the entire sequential solve. On 2,869 buses the same schedule reduced fitting time from 418.58 to 27.87\,ms. The complete solve accelerated by a factor of 3.70, considerably less than the factor of 15.0 for fitting. Both implementations used 836 iterations. KLU recorded the shortest time on the first five networks. On the largest, immediate Cap64 showed the larger CPU/GPU speedup, yet delayed Cap64 finished 159.11\,ms sooner on the GPU. Its sequential reference was also faster.
+
+On 1,354 buses, the profiled time per application averaged $24.17\,\mu$s for delayed static Cap64 and $312.53\,\mu$s for GPU ILU(0). Yet ILU(0) required only 159 iterations against 401, and its complete solve was faster. Each avoided iteration also saved a Jacobian product, two orthogonalization passes and a host synchronization. On 9,241 buses, the reordered ILU dependency structure had 482 levels, up from 86. The profiled cost per application was $2{,}211.02\,\mu$s for ILU(0) and $33.67\,\mu$s for Cap64. Here ILU(0) also needed more iterations, 2,425 versus 2,181. The application averages include true residual checks. They describe one profiled solve per variant and depend on the level-scheduled implementation of ILU(0).
+
+\subsection{Host work and synchronization costs}\label{sec:costs}
+The timings in Table~\ref{tab:overheads} distinguish two costs that remain after removing dynamic selection. During setup, a batch cannot finish until the host has repaired its exceptional fits. During GMRES, the host waits for a new Hessenberg column before it can update the projected problem. These dependencies recur at different frequencies.
+
+\begin{table}[!htbp]
+\caption{Delayed static Cap64 on the GPU. Entries are median cumulative times in ms per solve. Repair includes copies and lies within fitting. Column waits lie within GMRES. Upload covers the Jacobian values and right-hand sides only.}
+\label{tab:overheads}
+\centering\small\renewcommand{\arraystretch}{1.11}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rrrrrrr@{}}
+\toprule
+Buses & Symbolic & Fitting & Repair & Upload & GMRES & Column waits\\
+\midrule
+118 & 1.63 & 4.52 & 0.00 & 0.08 & 11.28 & 6.59\\
+300 & 4.85 & 5.41 & 0.00 & 0.17 & 26.08 & 15.73\\
+1,354 & 21.73 & 13.29 & 2.11 & 0.48 & 71.96 & 47.80\\
+2,869 & 57.03 & 27.87 & 8.75 & 0.92 & 176.22 & 128.37\\
+9,241 & 218.23 & 202.52 & 155.15 & 2.92 & 471.15 & 329.27\\
+13,659 & 324.83 & 277.40 & 213.36 & 3.38 & 821.27 & 695.71\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+On 9,241 buses, only 205 of 9,240 tasks per batch exceeded the size limits. Nevertheless, symbolic work and repairs together accounted for 88.8\% of setup, taking the median of the per-run shares. On 13,659 buses the corresponding share was 89.4\%. One reason is the granularity of the repair path. If even one task fails the size test, the implementation copies the full FP64 coefficient array to the host and back. On the largest case, the initial one-hop batch and six mixed batches therefore moved
+\[
+  2\cdot8\,(174{,}703+6\cdot349{,}378)
+    \;=\;36{,}335{,}536\ \text{bytes}
+\]
+in coefficient copies alone, about 34.65\,MiB. Because the graph identifies oversized tasks in advance, the host could assemble a list of their coefficient slots. Transferring only these entries would reduce the traffic at the cost of an extra gather and scatter. The repair timer includes CPU factorization, so the timings cannot isolate the saving from this change.
+
+The communication pattern in GMRES is different. On 9,241 buses, 2,181 Arnoldi steps returned about 441\,KiB of Hessenberg entries in total, using $\sum_a\ell_a(\ell_a+3)/2$ doubles. Each column nevertheless required a separate synchronization. The median cumulative wait of 329.27\,ms includes device work enqueued before the copy. It measures how long the host waited for those results. Estimating how much time a device-side stopping test could save would require a separate measurement.
+
+\subsection{Why GMRES(50) stalled on 13,659 buses}\label{sec:restartcheck}
+All 20 short-cycle GPU Cap64 trials stopped at the fourth Newton system. With immediate activation the true relative residual was 0.05232 after three cycles and 0.05201 after twenty. With delayed activation it ended at 0.04893. Both were well above the target of 0.01. In a separate sequential check, allowing 4,000 iterations at restart 50 left the immediate residual near 0.05200. This behavior differs from the 2,869-bus retry, where a higher iteration limit sufficed.
+
+To isolate the role of the restart, Table~\ref{tab:restartcheck} gives the results of a sequential FP64 sweep on Apple silicon with single-threaded OpenBLAS. Each entry is one diagnostic solve with the same flat start, tolerances and 1,000-iteration limit as the final runs. The last column follows from~\eqref{eq:cyclecost} for $n=23{,}225$.
+
+\begin{table}[!htbp]
+\caption{Restart sensitivity of static Cap64. Failures give the first unsuccessful system (numbered from one) and its true relative residual. Successful runs give total Arnoldi steps. Memory covers a single allocated basis.}
+\label{tab:restartcheck}
+\centering\small\renewcommand{\arraystretch}{1.12}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rllr@{}}
 \toprule
 Restart & Immediate & Delayed & Basis (MiB)\\
 \midrule
@@ -920,20 +1117,97 @@ Restart & Immediate & Delayed & Basis (MiB)\\
 400 & Converged, 1,797 steps & Converged, 1,511 steps & 71.05\\
 500 & Converged, 1,797 steps & Converged, 1,511 steps & 88.77\\
 \bottomrule
-\end{tabular}
+\end{tabular*}
 \end{table}
 
-At restart 50 the immediate schedule reduced the relative residual of the fourth system to $0.05232$ after three cycles. Seventeen more cycles only brought it to $0.05201$. Raising $L$ to 4,000 in a separate check left the residual near $0.05200$. The short cycles made little progress even with four times the budget.
+A comparison on a common fourth system is possible at restarts 200 and 500 with immediate activation. The first three systems took 40, 93 and 171 steps in both runs without restarting. On system four, GMRES(200) reached 0.04118 after 200 iterations and 0.01126 after five cycles. GMRES(500) met the target in 321 iterations in its first cycle. Retaining the basis allowed GMRES to choose all coefficients jointly, as in Proposition~\ref{prop:restart}. Comparing systems at restart 50 and 500 would confound this effect with an earlier change in the Newton trajectory.
 
-A direct comparison on a common linear system is possible for the immediate runs at restart 200 and 500. Both completed the first three systems in 40, 93 and 171 steps, with no restarts and identical mismatch histories. On the fourth system GMRES(200) reached $0.04118$ after 200 steps and $0.01126$ after five cycles. Retaining the basis beyond step 200 let GMRES(500) meet the tolerance in 321 steps in its first cycle. Proposition~\ref{prop:restart} explains the extra freedom available before a restart. It does not predict the number of iterations needed.
+On the server, GMRES(500) completed every Cap64 system in one cycle. The longest cycles took 384 steps with immediate activation and 400 with delayed activation. The delayed schedule needed 1,511 iterations against 1,797 and an estimated 41.83 versus 50.94 billion CGS2 operations by~\eqref{eq:cyclecost}. Longer cycles require a larger basis and more orthogonalization work per late iteration. We did not optimize the restart length. The sequential test already succeeded at 400.
 
-At restart 500, immediate and delayed activation took eight and seven Newton steps with final mismatches of $3.25\times10^{-10}$ and $7.19\times10^{-9}$, respectively. Within each schedule, the dynamic control produced the same iteration counts and identical exported voltages as its static counterpart. Across schedules the largest angle difference was $3.19\times10^{-8}$ radians. Tightening only the outer tolerance to $10^{-10}$ reduced that difference to $8.84\times10^{-10}$ radians, consistent with stopping at different accuracies near the same solution.
+\subsection{Two solutions of the 13,659-bus equations}\label{sec:roots}
+We reconstructed the phasors from all 50 successful solves on this network, including eight KLU and 42 iterative runs. Re-evaluating~\eqref{eq:pf} at the exported states gave a maximum $\|F\|_\infty$ of $8.1623\times10^{-9}$ per unit.
 
-The longest cycle used 384 vectors for Arnoldi steps with immediate activation and 400 with delayed activation. The separate GPU comparison uses a restart length of 500 to allow variation in floating-point reductions. The additional capacity costs 17.72\,MiB per basis relative to restart 400. The checks establish feasibility on the sequential implementation. They do not establish an optimal restart length or a GPU speedup.
+Within each schedule, the static and dynamic GPU voltages agreed component by component. Relative to the first CPU static run of that schedule, all static outputs agreed to within $2.16\times10^{-12}$ radians and $4.61\times10^{-13}$ per unit. KLU and immediate GPU Cap64 differed by 2.875 radians at bus 3,080 and 0.03350 per unit at bus 3,876. These maxima persist after wrapping the angles modulo $2\pi$ and using the same reference phasor.
 
-% Add the matched static and dynamic GPU measurements here after the final campaign.
+A single transformer connects reference bus 1 to bus 3,876. Its real tap $\tau=1.004729$ is on the bus 3,876 side. With no load or shunt at bus 1 and zero branch charging, $u_1=1.031695$ and $z=0.003521+\mathrm{i}\,0.140801$ per unit give the generator output on a 100\,MVA base,
+\begin{equation}
+ P_{G1}+\mathrm{i}Q_{G1}
+   =100\,u_1\,\overline{\left(\frac{u_1-u_{3876}/\tau}{z}\right)} .
+ \label{eq:slack}
+\end{equation}
+Table~\ref{tab:roots} shows why a small mismatch can coexist with vastly different generator outputs. The terminal voltages are nearly opposite in phase for KLU. The voltage drop $|u_1-u_{3876}/\tau|$ in~\eqref{eq:slack} is 2.004 per unit for KLU and 0.107 per unit for Cap64.
+
+\begin{table}[!htbp]
+\caption{Two numerical solutions from the same flat start. The rows use the first KLU and immediate static GPU Cap64 trials in the long-cycle group. Mismatches were recomputed from the exported states. The generator's upper limits are 100\,MW and 40\,MVAr.}
+\label{tab:roots}
+\centering\small\renewcommand{\arraystretch}{1.14}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrrr@{}}
+\toprule
+Solver & $\|F\|_\infty$ (p.u.) & $\theta_{3876}$ (deg) & $V_{3876}$ (p.u.) & $P_{G1}$ (MW) & $Q_{G1}$ (MVAr)\\
+\midrule
+CPU KLU & $4.62\times10^{-9}$ & $-170.385$ & 0.98418 & 156.39 & 1459.71\\
+GPU Cap64 & $3.26\times10^{-10}$ & $-5.914$ & 1.01768 & 76.87 & 15.81\\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+Figure~\ref{fig:roots} traces the two Newton trajectories and shows the voltage drop that enters~\eqref{eq:slack}. On the first update, the maximum mismatch fell from 200.99 to 95.66 per unit with KLU and to 25.09 with immediate Cap64. KLU halved its third correction. Cap64 accepted every full step. Both trajectories crossed the stopping threshold, although the terminal phasors at bus 3,876 ended up on opposite sides of the complex plane.
+
+\begin{figure}[!htbp]
+\centering
+\begin{tikzpicture}[font=\footnotesize]
+\definecolor{capblue}{RGB}{25,80,128}
+\definecolor{caprust}{RGB}{167,67,24}
+\begin{scope}[x=.77cm,y=.36cm]
+ \node[font=\small\bfseries] at (4,4.4) {(a) Maximum power mismatch};
+ \foreach \y in {-10,-8,-6,-4,-2,0,2}{
+  \draw[black!14] (0,\y)--(8.35,\y);
+  \node[anchor=east] at (0,\y) {$10^{\y}$};}
+ \draw[black!60] (0,2.9)--(0,-10)--(8.35,-10);
+ \foreach \x in {0,1,...,8}{
+  \draw[black!60] (\x,-10)--(\x,-10.18);
+  \node[below] at (\x,-10.2) {\x};}
+ \node at (4,-12.1) {Accepted Newton steps};
+ \draw[black!65,densely dashed] (0,-8)--(8.35,-8);
+ \node[anchor=south west,inner sep=2pt] at (.1,-8) {Tolerance};
+ \draw[caprust,thick,dashed] plot[mark=*,mark options={solid,fill=white},mark size=1.9pt] coordinates {
+ (0,2.30318) (1,1.98073) (2,0.96832) (3,0.66076) (4,-0.81431) (5,-3.05345) (6,-8.33560)};
+ \draw[capblue,thick] plot[mark=*,mark size=1.55pt] coordinates {
+ (0,2.30318) (1,1.39952) (2,0.11444) (3,-0.75233) (4,-0.94587) (5,-3.84506)
+ (6,-4.57948) (7,-7.41839) (8,-9.49015)};
+ \node[text=caprust,anchor=west,fill=white,inner sep=1pt] at (3.15,.91) {CPU KLU};
+ \node[text=capblue,anchor=west,fill=white,inner sep=1pt] at (.15,-3.57) {GPU Cap64};
+ \draw[capblue,thin] (2.76,-3.3)--(2.95,-1.05);
+\end{scope}
+\begin{scope}[shift={(10.2cm,-1.1cm)},x=2.16cm,y=2.16cm]
+ \node[font=\small\bfseries] at (0,1.28) {(b) Voltage phasors};
+ \draw[black!20] (0,0) circle[radius=2.16cm];
+ \draw[black!50,-{Stealth[length=1.4mm]}] (-1.24,0)--(1.25,0) node[above,text=black] {$\Re$};
+ \draw[black!50,-{Stealth[length=1.4mm]}] (0,-1.05)--(0,1.06) node[anchor=north east,inner sep=3pt,text=black] {$\Im$};
+ \draw[black!85,thick,-{Stealth[length=1.8mm]}] (0,0)--(1.031695,0);
+ \draw[caprust,dashed,very thick,-{Stealth[length=1.8mm]}] (0,0)--(-.9658,-.1636);
+ \draw[capblue,very thick,-{Stealth[length=1.8mm]}] (0,0)--(1.0075,-.1044);
+ \node[anchor=south east] at (1.105,.04) {$u_1$};
+ \node[caprust,anchor=north] at (-.83,-.2) {KLU};
+ \node[capblue,anchor=north] at (.84,-.18) {Cap64};
+ \node[font=\scriptsize,anchor=south west,inner sep=1pt,fill=white] at (.12,.63) {$|u|=1$};
+ \node at (0,-1.51) {Bus 3,876 referred to bus 1};
+\end{scope}
+\end{tikzpicture}
+\caption{Flat-start KLU and immediate static Cap64 on 13,659 buses, first trial of the long-cycle group. The left panel shows $\|F(x_k)\|_\infty$ in per unit on a logarithmic scale. The right panel shows the reference phasor $u_1$ and the two final values of $u_{3876}/\tau$. The distance from each colored tip to the reference tip determines the current magnitude through the branch.}
+\label{fig:roots}
+\end{figure}
+
+To test sensitivity to initialization, we repeated the direct Newton solve with SciPy and the same C++ power-flow model. The flat start reproduced the KLU mismatch history. Starting from the case voltages instead gave a solution within $5.54\times10^{-8}$ radians and $3.34\times10^{-9}$ per unit of all 42 iterative results. The direct solver reached both numerical solutions of the fixed-type equations under different initializations. The initial state and the sequence of accepted corrections both matter.
+
+Equation~\eqref{eq:pf} omits both power balances at the reference bus. Its generator outputs are consequences of the solution, and the solver imposes no bounds on them. The KLU branch violates both upper limits in Table~\ref{tab:roots}. The Cap64 branch satisfies these two limits. We did not test network-wide feasibility or stability. We therefore exclude the KLU time on this case from any claim of speedup to the same solution.
+
 \section{Conclusion}
-The reduced network determines how many rows and columns each candidate fit will occupy. That observation lets static Cap64 choose the largest permitted support at each bus before fitting any coefficients. The resulting inverse minimizes the squared fitting error within this restricted family while preserving the one-hop size exceptions. In the pilot, limiting the dimensions of expanded tasks sharply reduced host repair time on the 2,869-bus case. The four schedules in Table~\ref{tab:schedules} distinguish the cost of numerical selection from the effect of using the mixed inverse on the first system. On the largest test case the sequential solver needed a longer Krylov cycle to converge within the prescribed budget. At a fixed activation step, the static and dynamic CPU implementations reached identical voltages with GMRES(500). Measuring the end-to-end GPU benefit of removing selection requires the matched timing runs.
+The network graph and bus types identify which two-hop problems fit the regular GPU kernel. Choosing those fits before numerical factorization avoids a redundant one-hop batch when the first GMRES solve uses the mixed pattern. At fixed immediate activation this reduced median time to solution by 4.75--8.14\% with identical GPU voltage outputs. With delayed activation, both methods use the first batch for the first correction. Removing selection alone then saved little on the largest networks.
+
+We favor static selection with delayed activation for a single flat-start solve on this implementation. It gave the lowest median among the four schedules on five of six cases, with an effective tie on the largest. On 300 buses immediate activation was faster. Even with the size restriction, the CPU must still handle oversized one-hop tasks. KLU was fastest on the five smaller networks. On the largest, every iterative variant failed at restart 50 and converged at restart 500 with the same iteration limit. These results cover one GPU architecture, six networks and fixed bus types.
+
+The delayed static implementations reached matching voltages on 13,659 buses, with a CPU/GPU speedup of 17.76. The flat-start KLU solution exceeded both active and reactive power limits at the reference generator. A timing comparison on that network therefore requires a voltage check as well as a residual tolerance.
 
 \clearpage
 \appendix
@@ -1293,6 +1567,4 @@ NVIDIA. \href{https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html}{
 \end{thebibliography}
 \endgroup
 \end{document}
-
-
 

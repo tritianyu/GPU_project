@@ -1,15 +1,42 @@
 # How to design a GPU-friendly Preconditioner for Newton–GMRES Power Flow
 
-本项目包含独立的 Overleaf 稿件 [report/main.tex](report/main.tex)、六个
-[MATPOWER 算例](data/README.md)、C++17 顺序基准和单卡 CUDA 实现。
-主方法为静态 `--method cap64`。它用约化电网和母线类型确定各局部 QR 的尺寸，
-把能放入 64 行、32 列内核的任务扩展到两跳。求解期间复用稀疏结构，每步重算系数。
-[论文 PDF](report/report.pdf) 中的 GPU 先导数据来自原动态版本。
+**[最终报告 PDF](report/report.pdf) · [Overleaf 源文件](report/main.tex) · [MATPOWER 算例](data/README.md) · [实验指南](scripts/EXPERIMENTS.md)**
 
-## 在 Nash 跑最后一轮 Cap64 实验
+本项目研究如何为交流潮流的 Newton–GMRES 求解器构造适合 GPU 的稀疏近似逆（SPAI）预条件器。
+仓库提供 C++17 单线程基准和单卡 CUDA 实现。报告的图表和参考文献都在 `main.tex` 中，
+上传这一个文件到 Overleaf 并选用 pdfLaTeX 即可编译。
 
-在 Nash 登录节点执行以下命令。若服务器上有未提交的 README 修改，请先保留副本或用
-`git stash push -- README.md` 保存，再更新仓库。
+**静态 Cap64** 根据约化电网的连接关系和母线类型，预先计算每个局部最小二乘问题的尺寸。
+如果两跳邻域对应的矩阵不超过 64 行、32 个系数列，就扩展到两跳，否则保留一跳。
+GPU 并行完成各母线的局部 QR 拟合，超限任务由 CPU 处理。网络结构和母线类型不变时，
+各 Newton 步复用稀疏布局，重新拟合系数。GMRES 通过稀疏矩阵向量乘法应用预条件器。
+
+## 主要结果
+
+实验使用 Nash 集群上的 Intel Xeon Silver 4210 和 Quadro RTX 6000，采用 FP64。
+下表为完整潮流求解时间的中位数，单位为 ms，包含预条件器构造、线性求解和 Newton 回溯。
+前五个网络使用 GMRES(50)，每组 5 次。13,659 母线使用单独的 GMRES(500) 组，每组 3 次。
+最后一列用单线程 CPU 的静态延迟版时间除以 GPU 同算法时间。
+
+| 母线数 | GPU 动态首步 | GPU 静态首步 | GPU 动态延迟 | GPU 静态延迟 | CPU 静态延迟 | 静态延迟加速比 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 118 | 20.72 | 19.03 | 20.14 | 18.75 | 10.96 | 0.58× |
+| 300 | 39.41 | 36.27 | 39.38 | 37.87 | 50.63 | 1.34× |
+| 1,354 | 119.46 | 111.30 | 112.24 | 110.36 | 318.44 | 2.89× |
+| 2,869 | 298.18 | 284.02 | 274.05 | 268.09 | 991.22 | 3.70× |
+| 9,241 | 1006.69 | 932.91 | 928.74 | 915.31 | 6469.55 | 7.07× |
+| 13,659 | 1707.78 | 1612.71 | 1453.95 | 1453.60 | 25822.31 | 17.76× |
+
+- **首步启用**时，静态版省去一次一跳布局和整批拟合。相较同样首步启用的动态版，构造时间缩短 14.11%–24.10%，总时间缩短 4.75%–8.14%。
+- **延迟启用**时，第一步用一跳，第二步开始用混合模式。两版都需要首次拟合，动态选点还能与首次 GMRES 重叠。静态延迟版在六个网络中的五个取得四种 Cap64 方案中最低的时间中位数，但在 13,659 母线上仅比动态延迟版快 0.35 ms，差异小于计时波动。
+- **与直接法比较**时，单线程 KLU 在前五个网络中最快。13,659 母线上，所有迭代方法在 GMRES(50) 下达到迭代上限，在 GMRES(500) 下全部收敛。从同一平坦初值出发，KLU 与 Cap64 收敛到不同的潮流解。KLU 解中参考机组的有功和无功出力均超过算例给定的上限，因此报告单列该次 KLU 耗时，不用它计算同解加速比。
+
+完整的构造耗时、Gain 与 Loss 对照、CPU 回退和同步开销、重启敏感性及多解复核见[报告第 4 节](report/report.pdf#page=23)。
+
+## 在 Nash 复现报告实验
+
+已有仓库和 `gpu_deps` 环境时，在 Nash 登录节点执行以下命令。首次安装见下文。
+如果工作区有本地修改，请先保存再更新仓库。
 
 ```bash
 cd ~/GPU_project
@@ -24,10 +51,21 @@ bash scripts/final.sh
 对容易在短重启下停滞的 13659 母线，脚本自动另跑 GMRES(500)，保持每个系统
 1000 次迭代上限及原容差。需要单独重跑这一组时用 `bash scripts/final.sh m500`。
 比较耗时时分别查看 `main/` 和 `m500/`，保留主实验中所有不收敛的记录。
-先回传 `runs/final-XXXXXXXX-index.tar.gz`，各网络的完整压缩包留在服务器上供复核。
 只查看清单用 `bash scripts/final.sh --plan`，只编译和校验用 `bash scripts/final.sh check`。
 
-**[实验顺序、对应命令和结果回传](scripts/EXPERIMENTS.md)**。下面是首次安装和手动分步运行的说明。
+实验版本为 `6c1edcd`，默认随机种子为 `2026`。每次运行创建独立的 `runs/final-XXXXXXXX/`。
+原始输出保留在运行环境中，Git 仓库包含复现脚本、输入数据和报告。
+
+| 输出 | 用途 |
+|---|---|
+| `status.csv`、`archives.csv` | 核对各阶段的失败次数、Slurm 退出状态和归档路径。脚本正常退出时仍可能有求解未收敛。 |
+| `<case>/main/summary.csv`、`failures.csv` | 查看主实验的计时、迭代数和失败原因。长重启组单独保存在 `<case>/m500/`。 |
+| `cap64-pairs.csv`、`state-checks.csv` | 在相同启用时机下核对静态与动态版本，并检查各解与参考解的电压差。 |
+| `<case>/profile/` | 查看单次应用和 QR 内核的分项计时。分项测试不计入主实验的总时间中位数。 |
+
+`runs/final-XXXXXXXX-index.tar.gz` 包含清单、计时、日志和状态检查摘要。
+复核最终电压时使用对应的 `runs/final-XXXXXXXX-<case>.tar.gz`，其中保留了各次求解的 `*.state.csv`。
+详细命令见[实验指南](scripts/EXPERIMENTS.md)。
 
 ## 在 Nash 上编译和运行
 
@@ -130,32 +168,33 @@ python3 scripts/compare.py runs/smoke/case118_{cpu,gpu}_gain_mixed_fit_r1.invers
 python3 scripts/compare.py runs/smoke/case118_{cpu,gpu}_gain_default_solve_r1.state.csv
 ```
 
-3. 在同一个作业里跑两组小算例，确认运行时间和内存需求。直接执行单个求解器时也要限制 BLAS 线程数。
+3. 在同一个作业里跑两个小算例，检查四种 GPU Cap64 配置和预算受限的 Loss 对照。直接执行单个求解器时也要限制 BLAS 线程数。
 
 ```bash
-CASES="case118 case300" REPS=1 WARMUP=0 METHODS="gain ilu klu" \
-  srun --gres=shard:1 --cpus-per-task=4 --mem=4G bash scripts/run.sh main runs/pilot
+CASES="case118 case300" REPS=1 WARMUP=0 BACKENDS=gpu METHODS="cap64 loss" \
+  srun --gres=shard:1 --cpus-per-task=4 --mem=4G bash scripts/run.sh final runs/pilot
 
 srun --gres=shard:1 --cpus-per-task=4 --mem=4G \
   env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
-  ./build/pfbench --case data/case118.m --backend gpu --method gain \
+  ./build/pfbench --case data/case118.m --backend gpu --method cap64 --delay \
+  --restart 50 --limit 1000 --eta 0.01 \
   --mode solve --out runs/manual --tag example
 ```
 
-### 长实验与作业管理
+### 手动提交作业与扩展实验
 
-主实验有 6 个网络，每个网络 20 个变体，每个变体 11 次独立计时。
-每次计时在同一进程内预热 3 次。可以先在登录节点生成清单，再按算例分批提交。
+报告的主实验对应 `scripts/run.sh final`。下例使用手动编译的 `build/pfbench`，
+先生成清单，再提交单个算例。旧的 `scripts/run.sh main` 保留了早期的 20 种配置，不含 Cap64。
 下例的时限和内存仅为起点，按试跑估计和分区限制调整。
 
 ```bash
-PLAN_ONLY=1 bash scripts/run.sh main runs/preview
-CASES=case118 sbatch --time=00:30:00 scripts/run.sbatch main
+PLAN_ONLY=1 bash scripts/run.sh final runs/preview
+CASES=case118 sbatch --time=00:30:00 scripts/run.sbatch final
 squeue -u "$USER"
 ```
 
 `scripts/run.sbatch` 默认申请一个 shard、4 个 CPU 和 4G 主机内存。
-日志为 `pfbench-<作业号>.out`，上例的结果为 `runs/main-<作业号>/`。
+日志为 `pfbench-<作业号>.out`，上例的结果为 `runs/final-<作业号>/`。
 优先检查 `failures.csv`。完整的分组计时通过检查后才计算速度比。
 完整两跳拟合可能需要更多内存。CPU 扩展实验只申请 CPU。
 
